@@ -13,8 +13,8 @@
     }
   },
   "secrets": {
-    "ORCAROUTER_API_KEY": {
-      "description": "OrcaRouter key (https://www.orcarouter.ai). Pays for the AI that reads your resume and fills forms."
+    "GEMINI_API_KEY": {
+      "description": "Google Gemini API key (https://aistudio.google.com/apikey)"
     }
   },
   "postCreateCommand": "pip install -e . && ([ -f my_profile/seed_config.sh ] && bash my_profile/seed_config.sh || true)",

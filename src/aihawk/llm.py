@@ -141,8 +141,10 @@ def money(cost: float) -> str:
 
 
 def refused(error: BaseException) -> bool:
-    """Whether OrcaRouter refused the key: the one failure that the person must fix before anything can work."""
-    return isinstance(error, AuthenticationError)
+    """Whether the AI service refused the key: the one failure that the person must fix before anything can work."""
+    if isinstance(error, AuthenticationError):
+        return True
+    return isinstance(error, APIStatusError) and error.status_code == 400 and "api_key_invalid" in str(error).lower()
 
 
 def not_answering(error: BaseException) -> bool:

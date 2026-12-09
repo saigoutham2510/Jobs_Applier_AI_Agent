@@ -13,14 +13,34 @@ from openai import APIStatusError, AsyncOpenAI
 
 from aihawk import errors
 from aihawk.database import Job
-from aihawk.llm import account_problem, not_answering, refused
+from aihawk.llm import account_problem, not_answering, refused, structured
 
 DESCRIPTION_CHARS = 24000
 DECISION_ENDPOINT = "/systemone"
 # Postings are sent in batches to save requests. The endpoint refuses more than 512 questions in one request, one per
 # posting here. A batch is also kept to MAX_CHARS, a rough cap on its size at about four characters a token.
-MAX_POSTINGS = 512
-MAX_CHARS = 180_000 * 4
+MAX_POSTINGS = 20
+MAX_CHARS = 120_000
+
+SCORING_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "certainty": {"type": "number"},
+                },
+                "required": ["id", "certainty"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["verdicts"],
+    "additionalProperties": False,
+}
 # The words an endpoint's refusal uses for a request or context that is too big, which a smaller batch can cure.
 TOO_LARGE = re.compile(r"context|too (?:large|long|many)")
 
@@ -87,8 +107,18 @@ async def _read(client: AsyncOpenAI, model: str, cv: str, jobs: list[Job], asked
     """One request's values. A request too large for the endpoint is split in two and each half tried again. A service that does not
     answer leaves its postings not judged. Any other failure ends the request at once, without a split: its postings have no
     verdict, and `why` says why."""
+    system_prompt = (
+        "You evaluate job postings against a candidate CV and selection criteria. "
+        "For every posting ID (p00, p01, ...), return a verdict with its exact id and a certainty "
+        "float from 0.0 (definitely does not fit) to 1.0 (definitely fits)."
+    )
+    postings_text = "\n\n---\n\n".join(
+        f"[{_name(i)}] {job.title} at {job.company} ({job.location})\n{job.description[:3000]}"
+        for i, job in enumerate(jobs)
+    )
+    user_prompt = f"Criteria:\n{asked}\n\nCandidate CV:\n{cv}\n\nPostings:\n{postings_text}"
     try:
-        reply = await client.post(DECISION_ENDPOINT, body=request_body(model, cv, jobs, asked), cast_to=dict)
+        reply = await structured(client, model, system_prompt, user_prompt, "job_verdicts", SCORING_SCHEMA)
     except Exception as error:
         # A refused key, or an account with no credit, fails every request alike: splitting would only ask again, so it is raised
         # for the screen, and no posting is set aside for it.
@@ -101,8 +131,17 @@ async def _read(client: AsyncOpenAI, model: str, cv: str, jobs: list[Job], asked
             return [NOT_JUDGED] * len(jobs)
         why(errors.explained(error))
         return [None] * len(jobs)
-    answers = reply.get("answers") or {}
-    values = [_verdict(answers, index) for index in range(len(jobs))]
+    verdicts = reply.get("verdicts") or []
+    by_id: dict[str, float] = {}
+    for item in verdicts:
+        if isinstance(item, dict) and "id" in item and "certainty" in item:
+            try:
+                certainty = float(item["certainty"])
+            except (TypeError, ValueError):
+                continue
+            if 0.0 <= certainty <= 1.0:
+                by_id[str(item["id"])] = score(certainty)
+    values: list[Value] = [by_id.get(_name(i)) for i in range(len(jobs))]
     if any(value is None for value in values):
         why("The AI service left some out.")
     return values

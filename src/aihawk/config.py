@@ -11,18 +11,18 @@ import yaml
 
 CONFIG_FILE = "aihawk.yaml"
 KEY_FILE = "key"
-DEFAULT_BASE_URL = "https://api.orcarouter.ai/v1"
+DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 # The variable that holds the model key, unless the settings name another. The browser is given no variable that holds a key.
-KEY_ENV = "ORCAROUTER_API_KEY"
+KEY_ENV = "GEMINI_API_KEY"
 # Where a person gets a key. A referral link, as the README says: AIHawk gets a share of what is spent through it.
-KEY_URL = "https://www.orcarouter.ai/ref/ref_accd17afb78fc95ac4d7"
+KEY_URL = "https://aistudio.google.com/apikey"
 # Fills the forms and reads their screenshots. Chosen over z-ai/glm-5.3-flash, which was slower and dearer on the same forms.
-DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
+DEFAULT_MODEL = "gemini-2.5-flash"
 # For the plan and the other short calls of a search. deepseek-v4.1-flash did not keep the plan's nested schema, and
 # z-ai/glm-5.3-flash was too slow for a search.
-DEFAULT_QUICK_MODEL = "google/gemini-3.5-flash"
+DEFAULT_QUICK_MODEL = "gemini-2.5-flash"
 # Answers, for each posting, whether it is in line with the candidate, and how sure it is: that is the posting's score.
-DEFAULT_DECISION_MODEL = "typesafe/jev-1.14"
+DEFAULT_DECISION_MODEL = "gemini-2.5-flash"
 # The Hugging Face dataset the pipeline publishes to. It was GitHub's releases until 2026-11-08: see pipeline/publish.py.
 # Set in the environment, an application is a trial: the form is filled and the send control named, and nothing is sent, nor
 # counted. Read in one place, so what is sent and what is counted can never disagree about it.
@@ -124,13 +124,13 @@ class Config:
 
     def api_key(self) -> str:
         """The model's key: from the environment, or the one the person typed in."""
-        from_environment = os.environ.get(KEY_ENV, "").strip()
+        from_environment = os.environ.get(KEY_ENV, "").strip() or os.environ.get("GOOGLE_API_KEY", "").strip()
         if from_environment:
             return from_environment
         return self.key_file.read_text(encoding="utf-8-sig").strip() if self.key_file.is_file() else ""
 
     def key_from_environment(self) -> bool:
-        return bool(os.environ.get(KEY_ENV, "").strip())
+        return bool(os.environ.get(KEY_ENV, "").strip() or os.environ.get("GOOGLE_API_KEY", "").strip())
 
     def save_key(self, key: str) -> None:
         self.workspace.mkdir(parents=True, exist_ok=True)

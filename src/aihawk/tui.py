@@ -55,22 +55,22 @@ MAIL_CODE_QUESTION = "A site sent a code to your email. Which email is it, so AI
 MAIL_HINT = "AIHawk opens that inbox in its browser only to read those codes · Enter · Esc later"
 # The first thing a person with no key meets: a choice, not an input. 47 of the 176 computers asked for the key pressed Esc at the
 # bare input, which said nothing of what the key is for or what it costs.
-KEY_CHOICE_QUESTION = "AIHawk needs an OrcaRouter key"
+KEY_CHOICE_QUESTION = "AIHawk needs a Gemini API key"
 KEY_CHOICE_BODY = (
-    "OrcaRouter is the AI service that reads your resume and fills the forms. Signing up is free; add about $5 there, "
-    "and each application costs a few cents."
+    "Google Gemini is the AI service that reads your resume and fills the forms. Get a Gemini API key at "
+    "aistudio.google.com/apikey."
 )
 KEY_CHOICES = [("open", "Open the sign-up page"), ("have", "I have a key"), ("later", "Later")]
 KEY_CHOICE_HINT = "↑ ↓ choose · Enter picks · Esc later"
 KEY_CHOICE_ADDRESS = f"Sign-up page: {KEY_URL}"
-KEY_QUESTION = "Paste your OrcaRouter key"
+KEY_QUESTION = "Paste your Gemini API key"
 KEY_HINT = (
-    "AIHawk uses OrcaRouter, a paid AI service, to read your resume and fill the forms: a few cents per application.\n"
+    "AIHawk uses Google Gemini to read your resume and fill the forms.\n"
     f"Get a key at {KEY_URL}\n"
     "Ctrl+O opens it in your browser · It stays on this computer\n"
     "Enter saves · Esc later"
 )
-KEY_REFUSED = "OrcaRouter did not accept that key. Check it and paste it again."
+KEY_REFUSED = "Gemini did not accept that key. Check it and paste it again."
 NO_CREDIT_QUESTION = (
     "This key works, but its OrcaRouter account has no credit yet. AIHawk needs about $5 there to read your resume and the jobs: "
     "add them at orcarouter.ai."
@@ -92,7 +92,7 @@ RESUME_HINT = "PDF, .docx or text · Enter reads it · Esc later"
 MAIL_UNREADABLE = "Only Gmail and Outlook can be read for now; the rest works without."
 SENDING = "Applications are being sent: wait for them to finish."
 # Shown in place of the list while the key is left for later, and until one is given.
-NO_KEY = "AIHawk needs an OrcaRouter key to start. Press k to add it."
+NO_KEY = "AIHawk needs a Gemini API key to start. Press k to add it."
 NO_RESUME = "No resume yet. Press r and give the file."
 NO_JOBS = "No jobs found for these places and days. Press e to change them."
 # How long scoring waits after each request that got no answer, in seconds, before it asks again. After the last wait one more
@@ -532,7 +532,7 @@ class AIHawk(App[None]):
 
     async def key_prompt(self) -> str | None:
         problem, self.key_problem = self.key_problem, ""
-        return await self.push_screen_wait(TextPrompt(KEY_QUESTION, placeholder="sk-orca-...", password=True, hint=KEY_HINT, problem=problem, link=KEY_URL))
+        return await self.push_screen_wait(TextPrompt(KEY_QUESTION, placeholder="AIza...", password=True, hint=KEY_HINT, problem=problem, link=KEY_URL))
 
     async def resume_prompt(self) -> Path | None:
         """The file the person names, as a path; None when they name none."""
@@ -856,7 +856,7 @@ class AIHawk(App[None]):
             ("resume", "Resume", (self.session.resume_name() or "loaded") if config.cv.is_file() else "none yet"),
             ("answers", "Your answers", str(len(self.own_answers()))),
             ("mail", "Your mail", self.mail_words()),
-            ("key", "OrcaRouter key", "saved" if config.api_key() else "none yet"),
+            ("key", "Gemini API key", "saved" if config.api_key() else "none yet"),
             # The models are not here: a person does not choose one, and aihawk.yaml still changes them.
             ("folder", "Your files", str(config.workspace)),
         ]
