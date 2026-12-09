@@ -244,7 +244,7 @@ class AddJobRequest(BaseModel):
 class ApplyRequest(BaseModel):
     job_id: str
     dry_run: bool = True
-    resume: str = "Sai_Goutham_Goureddy_Master_ATS.pdf"
+    resume: str = "Sai_Goutham_Goureddy_Resume.pdf"
 
 
 class AnswerUpdate(BaseModel):
@@ -426,7 +426,7 @@ async def api_apply_job(req: ApplyRequest) -> dict[str, Any]:
     return {"ok": True, "mode": mode, "resume": req.resume}
 
 
-async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "Sai_Goutham_Goureddy_Master_ATS.pdf") -> None:
+async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "Sai_Goutham_Goureddy_Resume.pdf") -> None:
     prev_dry = os.environ.get("AIHAWK_DRY_RUN")
     try:
         if is_dry:
@@ -447,7 +447,7 @@ async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "Sai_Goutha
         else:
             cv_pdf = cfg.data_dir / "cvs" / "original-cv.pdf"
             if not cv_pdf.is_file():
-                fallback = Path("my_profile/Sai_Goutham_Goureddy_Master_ATS.pdf").resolve()
+                fallback = Path("my_profile/Sai_Goutham_Goureddy_Resume.pdf").resolve()
                 if fallback.is_file():
                     cv_pdf = fallback
         _log(f"Using resume: {cv_pdf.name}")
@@ -960,7 +960,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function runApply(jobId, dryRun) {
-      const resume = document.getElementById('resumeSelect').value || 'Sai_Goutham_Goureddy_Master_ATS.pdf';
+      const resume = document.getElementById('resumeSelect').value || 'Sai_Goutham_Goureddy_Resume.pdf';
       if (!dryRun && !confirm(`Submit a REAL application using ${resume}?`)) return;
       const res = await fetch('/api/jobs/apply', {
         method: 'POST',
@@ -976,7 +976,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const data = await res.json();
       const sel = document.getElementById('resumeSelect');
       const list = data.resumes || [];
-      sel.innerHTML = list.map(r => `<option value="${esc(r)}">${esc(r.replace('Sai_Goutham_Goureddy_','').replace('.pdf',''))}</option>`).join('');
+      const fmtResume = r => r === 'Sai_Goutham_Goureddy_Resume.pdf' ? 'Backend Java Resume' : (r === 'Sai_Goutham_Goureddy_AI_Platform_Engineer_Resume.pdf' ? 'AI Platform Engineer Resume' : r.replace('Sai_Goutham_Goureddy_','').replace('.pdf','').replace(/_/g,' '));
+  sel.innerHTML = list.map(r => `<option value="${esc(r)}">${esc(fmtResume(r))}</option>`).join('');
     }
 
     async function pollActivity() {
