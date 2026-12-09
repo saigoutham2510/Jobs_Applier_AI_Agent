@@ -6,7 +6,9 @@ import asyncio
 import csv
 import io
 import os
+import re
 import sqlite3
+import time
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
@@ -103,6 +105,77 @@ def _is_excluded_title(title: str) -> bool:
 
 app = FastAPI(title="GouthamHawk — Job Agent Dashboard")
 
+NO_SPONSOR_RE = re.compile(
+    r"(?i)\b("
+    r"will not sponsor|does not sponsor|do not sponsor|cannot sponsor|can't sponsor|unable to sponsor|"
+    r"no visa sponsorship|not offer(?:ing)? (?:visa )?sponsorship|without (?:the need for )?(?:visa )?sponsorship|"
+    r"sponsorship is not available|not eligible for (?:visa )?sponsorship|no sponsorship"
+    r")\b"
+)
+CLEARANCE_RE = re.compile(
+    r"(?i)\b("
+    r"u\.?s\.? citizenship (?:is )?required|must be a u\.?s\.? citizen|active (?:secret|top secret|ts/sci|dod|security) clearance|"
+    r"security clearance (?:is )?required|ability to obtain (?:a )?(?:secret|top secret|security) clearance"
+    r")\b"
+)
+_last_reconcile = 0.0
+
+
+def _auto_reconcile(force: bool = False) -> None:
+    global _last_reconcile
+    now_mono = time.monotonic()
+    if not force and (now_mono - _last_reconcile) < 30.0:
+        return
+    db_path = _home() / "data" / "jobs.db"
+    if not db_path.is_file():
+        return
+    _last_reconcile = now_mono
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(
+            "UPDATE jobs SET title = replace(title, '\u00e2\u20ac\u201c', '\u2013') WHERE title LIKE '%\u00e2\u20ac\u201c%'"
+        )
+        conn.execute(
+            "UPDATE jobs SET status = 'rejected', updated = ? WHERE status = 'submitted' AND lower(coalesce(note, '')) LIKE 'rejected:%'",
+            (now,),
+        )
+        conn.execute(
+            "UPDATE jobs SET status = 'skipped', note = 'Skipped \u2014 no visa sponsorship (auto-reconciled)', updated = ? WHERE status = 'submitted' AND lower(coalesce(note, '')) LIKE '%sponsor:no sponsorship%'",
+            (now,),
+        )
+        rows = conn.execute(
+            "SELECT id, title, description, note FROM jobs WHERE status IN ('new', 'scored', 'review', 'ready', 'blocked')"
+        ).fetchall()
+        for r in rows:
+            blob = f"{r['title'] or ''}\n{r['description'] or ''}\n{r['note'] or ''}"
+            m_ns = NO_SPONSOR_RE.search(blob)
+            m_cl = CLEARANCE_RE.search(blob)
+            if m_ns or m_cl:
+                reasons = []
+                if m_ns:
+                    reasons.append(f"no sponsorship ('{m_ns.group(0)}')")
+                if m_cl:
+                    reasons.append(f"citizenship/clearance ('{m_cl.group(0)}')")
+                note = "Skipped \u2014 " + "; ".join(reasons)
+                conn.execute(
+                    "UPDATE jobs SET status = 'skipped', note = ?, updated = ? WHERE id = ?",
+                    (note, now, r["id"]),
+                )
+        conn.execute(
+            "UPDATE jobs SET sent_at = COALESCE(sent_at, updated, ?) WHERE status = 'submitted' AND (sent_at IS NULL OR sent_at = '')",
+            (now,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@app.on_event("startup")
+def _on_startup() -> None:
+    _auto_reconcile(force=True)
+
 # Live background task state (single active browser apply job at a time)
 _activity: dict[str, Any] = {
     "running": False,
@@ -187,6 +260,7 @@ def api_jobs(
     direct_only: bool = Query(True, description="Exclude staffing/consulting/blocked companies and non-target stacks"),
     limit: int = Query(250, ge=1, le=2000),
 ) -> dict[str, Any]:
+    _auto_reconcile()
     raw_rows = _query_jobs()
     hidden_count = 0
     if direct_only:
@@ -319,6 +393,7 @@ def api_add_job(req: AddJobRequest) -> dict[str, Any]:
     finally:
         conn.close()
     _ = store
+    _auto_reconcile(force=True)
     _log(f"Added job: {req.company} — {req.title}")
     return {"ok": True, "id": url}
 
@@ -403,6 +478,7 @@ async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "Sai_Goutha
             os.environ.pop("AIHAWK_DRY_RUN", None)
         else:
             os.environ["AIHAWK_DRY_RUN"] = prev_dry
+        _auto_reconcile(force=True)
         _activity["running"] = False
 
 
