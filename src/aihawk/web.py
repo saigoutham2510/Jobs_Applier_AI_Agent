@@ -495,6 +495,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .btn-sm { padding: 4px 8px; font-size: 11.5px; }
     .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 16px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .kpi-card { cursor: pointer; transition: border-color 0.15s, transform 0.12s, background 0.15s; }
+    .kpi-card:hover { border-color: var(--primary); background: var(--hover); transform: translateY(-1px); }
     .kpi-label { font-size: 12px; color: var(--muted); }
     .kpi-val { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
     .c-blue { color: #60a5fa; } .c-green { color: #4ade80; } .c-amber { color: #fbbf24; } .c-red { color: #f87171; }
@@ -564,12 +566,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="kpis">
-      <div class="card"><div class="kpi-label">Total Jobs in Queue</div><div class="kpi-val" id="k-total">—</div></div>
-      <div class="card"><div class="kpi-label">Top Matches (≥ 4.5)</div><div class="kpi-val c-blue" id="k-high">—</div></div>
-      <div class="card"><div class="kpi-label">Applied</div><div class="kpi-val c-green" id="k-applied">—</div></div>
-      <div class="card"><div class="kpi-label">Interview / Offer</div><div class="kpi-val c-green" id="k-interview">—</div></div>
-      <div class="card"><div class="kpi-label">Blocked / Needs You</div><div class="kpi-val c-amber" id="k-blocked">—</div></div>
-      <div class="card"><div class="kpi-label">Closed / Rejected</div><div class="kpi-val c-red" id="k-closed">—</div></div>
+      <div class="card kpi-card" onclick="jumpTo('queue','all')" title="Show all jobs in queue"><div class="kpi-label">Total Jobs in Queue</div><div class="kpi-val" id="k-total">—</div></div>
+      <div class="card kpi-card" onclick="jumpTo('queue','top')" title="Show top matches (≥ 4.5)"><div class="kpi-label">Top Matches (≥ 4.5)</div><div class="kpi-val c-blue" id="k-high">—</div></div>
+      <div class="card kpi-card" onclick="jumpTo('applied','applied')" title="Open Applied Jobs Tracker"><div class="kpi-label">Applied</div><div class="kpi-val c-green" id="k-applied">—</div></div>
+      <div class="card kpi-card" onclick="jumpTo('queue','interview')" title="Show Interview / Offer jobs"><div class="kpi-label">Interview / Offer</div><div class="kpi-val c-green" id="k-interview">—</div></div>
+      <div class="card kpi-card" onclick="jumpTo('queue','blocked')" title="Show Blocked / Needs You jobs"><div class="kpi-label">Blocked / Needs You</div><div class="kpi-val c-amber" id="k-blocked">—</div></div>
+      <div class="card kpi-card" onclick="jumpTo('queue','closed')" title="Show Closed / Rejected jobs"><div class="kpi-label">Closed / Rejected</div><div class="kpi-val c-red" id="k-closed">—</div></div>
     </div>
 
     <div id="queueView">
@@ -690,6 +692,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById('viewQueueBtn').classList.toggle('active', v === 'queue');
       document.getElementById('viewAppliedBtn').classList.toggle('active', v === 'applied');
       if (v === 'applied') loadAppliedView();
+    }
+
+    function jumpTo(view, tab) {
+      if (view === 'applied') {
+        switchView('applied');
+        return;
+      }
+      switchView('queue');
+      document.getElementById('statusFilter').value = 'all';
+      const btn = document.querySelector(`.tab[data-tab="${tab}"]`);
+      if (btn) {
+        setTab(tab, btn);
+      } else {
+        currentTab = tab;
+        loadJobs();
+      }
+      document.getElementById('queueView').scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
 
     async function loadAppliedView() {
