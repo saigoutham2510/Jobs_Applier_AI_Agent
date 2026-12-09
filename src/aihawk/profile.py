@@ -205,6 +205,18 @@ async def install_resume(client: AsyncOpenAI, config: Config, path: Path, store:
     settings_path = config.workspace / CONFIG_FILE
     settings = (yaml.safe_load(settings_path.read_text(encoding="utf-8-sig")) or {}) if settings_path.is_file() else {}
     # The new resume replaces the plan; what the person set in the filters, such as what to exclude, is kept.
+    plan = profile["plan"]
+    sanitized_arcs = []
+    for arc in plan.get("arcs", []):
+        when = str(arc.get("when") or "").strip()
+        unless = str(arc.get("unless") or "").strip()
+        if not when and not unless:
+            continue
+        cleaned = dict(arc)
+        if when and unless:
+            cleaned.pop("unless", None)
+        sanitized_arcs.append(cleaned)
+    plan["arcs"] = sanitized_arcs
     filters = {
         **(settings.get("filters") or {}),
         "include": [node["id"] for node in profile["plan"]["nodes"]],
