@@ -369,6 +369,7 @@ async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "Sai_Goutha
             cv_file=cv_pdf,
             data_dir=cfg.data_dir,
             profile=cfg.browser_profile,
+            guidance="Work authorization: H-1B with approved I-140. Clearly state in form/notes that H-1B transfer and future visa sponsorship are required. If the posting explicitly states no visa sponsorship or requires US citizenship/clearance, stop and do not submit.",
         )
         status = getattr(outcome, "status", "done")
         note = getattr(outcome, "note", "")
