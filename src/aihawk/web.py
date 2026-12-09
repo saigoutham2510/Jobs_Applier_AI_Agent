@@ -253,12 +253,12 @@ class AddJobRequest(BaseModel):
 class ApplyRequest(BaseModel):
     job_id: str
     dry_run: bool = True
-    resume: str = "Sai_Goutham_Goureddy_Resume.pdf"
+    resume: str = "AUTO_TAILOR"
 
 
 class BatchApplyRequest(BaseModel):
     dry_run: bool = False
-    resume: str = "Sai_Goutham_Goureddy_Resume.pdf"
+    resume: str = "AUTO_TAILOR"
     max_jobs: int = 10
 
 
@@ -441,7 +441,30 @@ async def api_apply_job(req: ApplyRequest) -> dict[str, Any]:
     return {"ok": True, "mode": mode, "resume": req.resume}
 
 
-async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "Sai_Goutham_Goureddy_Resume.pdf") -> None:
+async def _resolve_resume(client: Any, cfg: Any, cv_text: str, job: Job, resume_name: str) -> tuple[Path, str]:
+    if resume_name == "AUTO_TAILOR":
+        try:
+            from aihawk.tailor import tailor_resume_for_job
+            pdf_path, rel_key = await tailor_resume_for_job(client, cfg.quick_model, cv_text, job, Path("my_profile"))
+            _log(f"Tailored resume ready: {rel_key}")
+            with sqlite3.connect(_db_path()) as conn:
+                conn.execute("UPDATE jobs SET resume_used = ? WHERE id = ?", (rel_key, job.id))
+                conn.commit()
+            return pdf_path, rel_key
+        except Exception as exc:
+            _log(f"Tailor fallback ({exc}); using base resume")
+    selected_pdf = Path("my_profile") / Path(resume_name).name
+    if selected_pdf.is_file():
+        return selected_pdf.resolve(), selected_pdf.name
+    cv_pdf = cfg.data_dir / "cvs" / "original-cv.pdf"
+    if not cv_pdf.is_file():
+        fallback = Path("my_profile/Sai_Goutham_Goureddy_Resume.pdf").resolve()
+        if fallback.is_file():
+            cv_pdf = fallback
+    return cv_pdf, cv_pdf.name
+
+
+async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "AUTO_TAILOR") -> None:
     prev_dry = os.environ.get("AIHAWK_DRY_RUN")
     try:
         if is_dry:
@@ -456,16 +479,8 @@ async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "Sai_Goutha
         client = make_client(cfg)
         store = _store()
         cv_text = cfg.cv.read_text(encoding="utf-8") if cfg.cv.is_file() else ""
-        selected_pdf = Path("my_profile") / Path(resume_name).name
-        if selected_pdf.is_file():
-            cv_pdf = selected_pdf.resolve()
-        else:
-            cv_pdf = cfg.data_dir / "cvs" / "original-cv.pdf"
-            if not cv_pdf.is_file():
-                fallback = Path("my_profile/Sai_Goutham_Goureddy_Resume.pdf").resolve()
-                if fallback.is_file():
-                    cv_pdf = fallback
-        _log(f"Using resume: {cv_pdf.name}")
+        cv_pdf, resume_key = await _resolve_resume(client, cfg, cv_text, job, resume_name)
+        _log(f"Using resume: {resume_key}")
 
         _log(f"Launching Firefox on {os.environ.get('DISPLAY')} for {job.url}")
         outcome = await apply_to_job(
@@ -487,7 +502,7 @@ async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "Sai_Goutha
             conn = sqlite3.connect(_home() / "data" / "jobs.db")
             try:
                 _ensure_resume_col(conn)
-                conn.execute("UPDATE jobs SET resume_used = ? WHERE id = ?", (cv_pdf.name, job.id))
+                conn.execute("UPDATE jobs SET resume_used = ? WHERE id = ?", (resume_key, job.id))
                 conn.commit()
             finally:
                 conn.close()
@@ -551,16 +566,7 @@ async def _run_batch_apply_task(jobs: list[Job], is_dry: bool, resume_name: str)
         client = make_client(cfg)
         store = _store()
         cv_text = cfg.cv.read_text(encoding="utf-8") if cfg.cv.is_file() else ""
-        selected_pdf = Path("my_profile") / Path(resume_name).name
-        if selected_pdf.is_file():
-            cv_pdf = selected_pdf.resolve()
-        else:
-            cv_pdf = cfg.data_dir / "cvs" / "original-cv.pdf"
-            if not cv_pdf.is_file():
-                fallback = Path("my_profile/Sai_Goutham_Goureddy_Resume.pdf").resolve()
-                if fallback.is_file():
-                    cv_pdf = fallback
-        _log(f"Batch using resume: {cv_pdf.name}")
+        _log(f"Batch resume mode: {resume_name}")
 
         total = len(jobs)
         for i, job in enumerate(jobs, 1):
@@ -573,6 +579,8 @@ async def _run_batch_apply_task(jobs: list[Job], is_dry: bool, resume_name: str)
             _activity["status"] = f"batch {i}/{total}"
             _log(f"[{i}/{total}] Starting {'DRY RUN' if is_dry else 'LIVE'}: {job.company} — {job.title}")
             try:
+                cv_pdf, resume_key = await _resolve_resume(client, cfg, cv_text, job, resume_name)
+                _log(f"[{i}/{total}] Resume: {resume_key}")
                 outcome = await apply_to_job(
                     client=client,
                     model=cfg.model,
@@ -599,7 +607,7 @@ async def _run_batch_apply_task(jobs: list[Job], is_dry: bool, resume_name: str)
                                 (cv_pdf.name, now_ts, job.id),
                             )
                         else:
-                            conn.execute("UPDATE jobs SET resume_used = ? WHERE id = ?", (cv_pdf.name, job.id))
+                            conn.execute("UPDATE jobs SET resume_used = ? WHERE id = ?", (resume_key, job.id))
                         conn.commit()
                     finally:
                         conn.close()
@@ -692,14 +700,15 @@ def api_resumes() -> dict[str, Any]:
     return {"resumes": pdfs}
 
 
-@app.get("/api/resumes/{filename}")
-def api_resume_file(filename: str) -> FileResponse:
-    if Path(filename).name != filename or not filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Invalid resume filename")
-    path = Path("my_profile") / filename
-    if not path.is_file():
+@app.api_route("/api/resumes/{rel_path:path}", methods=["GET", "HEAD"])
+async def api_resume_file(rel_path: str) -> FileResponse:
+    base_dir = Path("my_profile").resolve()
+    target = (base_dir / rel_path).resolve()
+    if not target.is_relative_to(base_dir) or target.suffix.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="Invalid resume path")
+    if not target.is_file():
         raise HTTPException(status_code=404, detail="Resume not found")
-    return FileResponse(path, media_type="application/pdf", filename=filename)
+    return FileResponse(target, media_type="application/pdf", filename=target.name)
 
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -984,9 +993,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   if (ru.startsWith('http')) {
     return `<a class="btn btn-sm" href="${esc(ru)}" target="_blank">View Drive Resume</a>`;
   }
+  if (ru.startsWith('tailored/')) {
+    const href = '/api/resumes/' + ru.split('/').map(encodeURIComponent).join('/');
+    return `<a class="btn btn-sm" href="${href}" target="_blank">Tailored PDF</a>`;
+  }
   if (ru.toLowerCase().endsWith('.pdf')) {
     const lbl = ru.includes('AI_Platform') ? 'AI Platform Resume' : 'Backend Java Resume';
-    return `<a class="btn btn-sm" href="/api/resumes/${encodeURIComponent(ru)}" target="_blank">${esc(lbl)}</a>`;
+    const href = '/api/resumes/' + ru.split('/').map(encodeURIComponent).join('/');
+    return `<a class="btn btn-sm" href="${href}" target="_blank">${esc(lbl)}</a>`;
   }
   return `<span class="meta">${esc(ru)}</span>`;
 }
@@ -996,9 +1010,14 @@ function resumeMetaBadge(ru) {
   if (ru.startsWith('http')) {
     return ` · <a href="${esc(ru)}" target="_blank" style="color:var(--accent);text-decoration:none;">Resume</a>`;
   }
+  if (ru.startsWith('tailored/')) {
+    const href = '/api/resumes/' + ru.split('/').map(encodeURIComponent).join('/');
+    return ` · <a href="${href}" target="_blank" style="color:var(--accent);text-decoration:none;">Tailored PDF</a>`;
+  }
   if (ru.toLowerCase().endsWith('.pdf')) {
     const lbl = ru.includes('AI_Platform') ? 'AI Platform Resume' : 'Backend Java Resume';
-    return ` · <a href="/api/resumes/${encodeURIComponent(ru)}" target="_blank" style="color:var(--accent);text-decoration:none;">${esc(lbl)}</a>`;
+    const href = '/api/resumes/' + ru.split('/').map(encodeURIComponent).join('/');
+    return ` · <a href="${href}" target="_blank" style="color:var(--accent);text-decoration:none;">${esc(lbl)}</a>`;
   }
   return ` · ${esc(ru)}`;
 }
@@ -1165,7 +1184,7 @@ function renderAppliedView() {
       const sel = document.getElementById('resumeSelect');
       const list = data.resumes || [];
       const fmtResume = r => r === 'Sai_Goutham_Goureddy_Resume.pdf' ? 'Backend Java Resume' : (r === 'Sai_Goutham_Goureddy_AI_Platform_Engineer_Resume.pdf' ? 'AI Platform Engineer Resume' : r.replace('Sai_Goutham_Goureddy_','').replace('.pdf','').replace(/_/g,' '));
-  sel.innerHTML = list.map(r => `<option value="${esc(r)}">${esc(fmtResume(r))}</option>`).join('');
+  sel.innerHTML = '<option value="AUTO_TAILOR">Auto-Tailor per Job (Gemini)</option>' + list.map(r => `<option value="${esc(r)}">${esc(fmtResume(r))}</option>`).join('');
     }
 
     async function runApplyAllReady(dryRun) {
