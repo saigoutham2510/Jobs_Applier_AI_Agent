@@ -1,5 +1,5 @@
 {
-  "name": "AIHawk (Sai Goutham) - desktop for Firefox",
+  "name": "GouthamHawk — AI Job Agent & Desktop",
   "build": {
     "dockerfile": "Dockerfile"
   },
@@ -13,7 +13,7 @@
       "onAutoForward": "openBrowser"
     },
     "8000": {
-      "label": "AIHawk Web Dashboard",
+      "label": "GouthamHawk Web Dashboard",
       "onAutoForward": "openBrowser"
     }
   },

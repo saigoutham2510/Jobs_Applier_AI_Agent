@@ -42,6 +42,8 @@ dev = ["pytest>=8", "ruff>=0.6", "pyarrow>=15"]  # pyarrow: the pipeline writes 
 [project.scripts]
 aihawk = "aihawk.cli:run"
 aihawk-web = "aihawk.web:run"
+gouthamhawk = "aihawk.cli:run"
+gouthamhawk-web = "aihawk.web:run"
 
 [project.urls]
 Homepage = "https://github.com/feder-cr/Jobs_Applier_AI_Agent"

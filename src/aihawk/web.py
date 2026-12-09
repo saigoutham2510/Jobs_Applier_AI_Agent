@@ -100,7 +100,7 @@ def _is_excluded_title(title: str) -> bool:
     low = (title or "").lower()
     return any(tok in low for tok in EXCLUDED_TITLE_WORDS)
 
-app = FastAPI(title="AIHawk Job Agent Dashboard")
+app = FastAPI(title="GouthamHawk — Job Agent Dashboard")
 
 # Live background task state (single active browser apply job at a time)
 _activity: dict[str, Any] = {
@@ -170,6 +170,7 @@ class AddJobRequest(BaseModel):
 class ApplyRequest(BaseModel):
     job_id: str
     dry_run: bool = True
+    resume: str = "Sai_Goutham_Goureddy_Master_ATS.pdf"
 
 
 class AnswerUpdate(BaseModel):
@@ -321,11 +322,11 @@ async def api_apply_job(req: ApplyRequest) -> dict[str, Any]:
     mode = "DRY RUN" if req.dry_run else "LIVE APPLY"
     _log(f"Starting {mode}: {stored.job.company} — {stored.job.title}")
 
-    asyncio.create_task(_run_apply_task(stored.job, req.dry_run))
-    return {"ok": True, "mode": mode}
+    asyncio.create_task(_run_apply_task(stored.job, req.dry_run, req.resume))
+    return {"ok": True, "mode": mode, "resume": req.resume}
 
 
-async def _run_apply_task(job: Job, is_dry: bool) -> None:
+async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "Sai_Goutham_Goureddy_Master_ATS.pdf") -> None:
     prev_dry = os.environ.get("AIHAWK_DRY_RUN")
     try:
         if is_dry:
@@ -340,11 +341,16 @@ async def _run_apply_task(job: Job, is_dry: bool) -> None:
         client = make_client(cfg)
         store = _store()
         cv_text = cfg.cv.read_text(encoding="utf-8") if cfg.cv.is_file() else ""
-        cv_pdf = cfg.data_dir / "cvs" / "original-cv.pdf"
-        if not cv_pdf.is_file():
-            fallback = Path("my_profile/Sai_Goutham_Goureddy_Master_ATS.pdf").resolve()
-            if fallback.is_file():
-                cv_pdf = fallback
+        selected_pdf = Path("my_profile") / Path(resume_name).name
+        if selected_pdf.is_file():
+            cv_pdf = selected_pdf.resolve()
+        else:
+            cv_pdf = cfg.data_dir / "cvs" / "original-cv.pdf"
+            if not cv_pdf.is_file():
+                fallback = Path("my_profile/Sai_Goutham_Goureddy_Master_ATS.pdf").resolve()
+                if fallback.is_file():
+                    cv_pdf = fallback
+        _log(f"Using resume: {cv_pdf.name}")
 
         _log(f"Launching Firefox on {os.environ.get('DISPLAY')} for {job.url}")
         outcome = await apply_to_job(
@@ -434,8 +440,15 @@ def api_export_csv() -> PlainTextResponse:
     return PlainTextResponse(
         buf.getvalue(),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="aihawk_applications.csv"'},
+        headers={"Content-Disposition": 'attachment; filename="gouthamhawk_applications.csv"'},
     )
+
+
+@app.get("/api/resumes")
+def api_resumes() -> dict[str, Any]:
+    prof = Path("my_profile")
+    pdfs = sorted(p.name for p in prof.glob("*.pdf")) if prof.is_dir() else []
+    return {"resumes": pdfs}
 
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -443,7 +456,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AIHawk — Job Agent Dashboard</title>
+  <title>GouthamHawk — Job Agent Dashboard</title>
   <style>
     :root {
       --bg: #0b1120; --card: #111827; --border: #1f2937; --fg: #f8fafc; --muted: #94a3b8;
@@ -516,10 +529,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="wrap">
     <div class="header">
       <div>
-        <h1>AIHawk — Job Agent Dashboard</h1>
-        <div class="sub">Gemini-powered job tracker, company queue &amp; live Firefox apply agent</div>
+        <h1>GouthamHawk — Job Agent Dashboard</h1>
+        <div class="sub">Sai Goutham's Gemini-powered job tracker, direct-client queue &amp; live Firefox apply agent</div>
       </div>
       <div class="btn-row">
+        <select id="resumeSelect" title="Active Resume for Apply / Dry Run" style="max-width:240px;"></select>
         <a id="vncBtn" class="btn btn-primary" href="#" target="_blank">Live Firefox (noVNC)</a>
         <a class="btn" href="/api/export.csv">Export CSV (Drive Tracker)</a>
         <button onclick="openProfile()">Profile &amp; Answers</button>
@@ -702,14 +716,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function runApply(jobId, dryRun) {
-      if (!dryRun && !confirm('Submit a REAL application for this job?')) return;
+      const resume = document.getElementById('resumeSelect').value || 'Sai_Goutham_Goureddy_Master_ATS.pdf';
+      if (!dryRun && !confirm(`Submit a REAL application using ${resume}?`)) return;
       const res = await fetch('/api/jobs/apply', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({job_id: jobId, dry_run: dryRun})
+        body: JSON.stringify({job_id: jobId, dry_run: dryRun, resume})
       });
       if (!res.ok) { const e = await res.json(); alert(e.detail || 'Could not start'); return; }
       pollActivity();
+    }
+
+    async function loadResumes() {
+      const res = await fetch('/api/resumes');
+      const data = await res.json();
+      const sel = document.getElementById('resumeSelect');
+      const list = data.resumes || [];
+      sel.innerHTML = list.map(r => `<option value="${esc(r)}">${esc(r.replace('Sai_Goutham_Goureddy_','').replace('.pdf',''))}</option>`).join('');
     }
 
     async function pollActivity() {
@@ -739,6 +762,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       `;
     }
 
+    loadResumes();
     loadJobs();
     pollActivity();
     setInterval(pollActivity, 3000);
