@@ -264,15 +264,26 @@ def api_update_status(req: StatusUpdate) -> dict[str, Any]:
     conn = sqlite3.connect(db_path)
     try:
         now = datetime.now(UTC).isoformat(timespec="seconds")
+        sent_clause = ", sent_at = COALESCE(sent_at, ?)" if req.status == "submitted" else ""
         if req.note is not None:
+            params = (
+                (req.status, req.note, now, now, req.job_id)
+                if req.status == "submitted"
+                else (req.status, req.note, now, req.job_id)
+            )
             cur = conn.execute(
-                "UPDATE jobs SET status = ?, note = ?, updated = ? WHERE id = ?",
-                (req.status, req.note, now, req.job_id),
+                f"UPDATE jobs SET status = ?, note = ?, updated = ?{sent_clause} WHERE id = ?",
+                params,
             )
         else:
+            params = (
+                (req.status, now, now, req.job_id)
+                if req.status == "submitted"
+                else (req.status, now, req.job_id)
+            )
             cur = conn.execute(
-                "UPDATE jobs SET status = ?, updated = ? WHERE id = ?",
-                (req.status, now, req.job_id),
+                f"UPDATE jobs SET status = ?, updated = ?{sent_clause} WHERE id = ?",
+                params,
             )
         conn.commit()
         if cur.rowcount == 0:
@@ -651,6 +662,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <th>Score</th>
             <th>Company &amp; Role</th>
             <th>Status</th>
+            <th>Date Applied</th>
             <th>Update / Notes</th>
             <th style="text-align:right;">Actions</th>
           </tr>
@@ -812,7 +824,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       const tbody = document.getElementById('tbody');
       if (!data.jobs.length) {
-        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:28px;">No matching jobs found.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:28px;">No matching jobs found.</td></tr>';
         return;
       }
       tbody.innerHTML = data.jobs.map(j => {
@@ -830,7 +842,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <td>
             <select onchange="updateStatus(decodeURIComponent('${jid}'), this.value, null)">${opts}</select>
           </td>
-          <td>
+          <td style="white-space:nowrap;color:var(--muted);">${esc(j.sent_at ? j.sent_at.slice(0,10) : '—')}</td>
+      <td>
             <textarea class="note-box" rows="2" placeholder="Add note..."
               onblur="updateStatus(decodeURIComponent('${jid}'), this.closest('tr').querySelector('select').value, this.value)">${esc(noteVal)}</textarea>
           </td>
