@@ -491,19 +491,40 @@ async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "AUTO_TAILO
             guidance="Work authorization: H-1B with approved I-140. Clearly state in form/notes that H-1B transfer and future visa sponsorship are required. If the posting explicitly states no visa sponsorship or requires US citizenship/clearance, stop and do not submit.",
         )
         status = getattr(outcome, "status", "done")
-        note = getattr(outcome, "note", "")
-        if not is_dry:
-            if status in STATUSES:
-                store.set_status(job.id, status, note=note)
-            conn = sqlite3.connect(_home() / "data" / "jobs.db")
-            try:
-                _ensure_resume_col(conn)
-                conn.execute("UPDATE jobs SET resume_used = ? WHERE id = ?", (resume_key, job.id))
-                conn.commit()
-            finally:
-                conn.close()
+        reason = (getattr(outcome, "reason", "") or "").strip()
+        summary = (getattr(outcome, "summary", "") or "").strip()
+        evidence = (getattr(getattr(outcome, "proof", None), "evidence", "") or "").strip()
+        detail = " — ".join(part for part in (reason, summary or evidence) if part) or status
+        now_ts = datetime.now(UTC).isoformat(timespec="seconds")
+        conn = sqlite3.connect(_home() / "data" / "jobs.db")
+        try:
+            _ensure_resume_col(conn)
+            if not is_dry:
+                if status in STATUSES:
+                    store.set_status(job.id, status, note=detail, reason=reason)
+                if status == "submitted":
+                    conn.execute(
+                        "UPDATE jobs SET resume_used = ?, sent_at = COALESCE(sent_at, ?) WHERE id = ?",
+                        (resume_key, now_ts, job.id),
+                    )
+                else:
+                    conn.execute("UPDATE jobs SET resume_used = ? WHERE id = ?", (resume_key, job.id))
+            else:
+                if status in ("blocked", "refused", "failed"):
+                    conn.execute(
+                        "UPDATE jobs SET status = ?, note = ?, reason = ?, resume_used = ?, updated = ? WHERE id = ?",
+                        (status, f"[Dry Run] {detail}", reason, resume_key, now_ts, job.id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE jobs SET note = ?, resume_used = ?, updated = ? WHERE id = ?",
+                        (f"[Dry Run OK] {detail}", resume_key, now_ts, job.id),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
         _activity["status"] = f"finished ({status})"
-        _log(f"Completed ({'DRY RUN' if is_dry else 'LIVE'}): {status} — {note}")
+        _log(f"Completed ({'DRY RUN' if is_dry else 'LIVE'}): {status} - {detail}")
     except Exception as exc:  # noqa: BLE001
         _activity["status"] = f"error: {type(exc).__name__}"
         _log(f"Error: {exc}")
@@ -589,25 +610,39 @@ async def _run_batch_apply_task(jobs: list[Job], is_dry: bool, resume_name: str)
                     guidance="Work authorization: H-1B with approved I-140. Clearly state in form/notes that H-1B transfer and future visa sponsorship are required. If the posting explicitly states no visa sponsorship or requires US citizenship/clearance, stop and do not submit.",
                 )
                 status = getattr(outcome, "status", "done")
-                note = getattr(outcome, "note", "")
-                if not is_dry:
-                    if status in STATUSES:
-                        store.set_status(job.id, status, note=note)
-                    conn = sqlite3.connect(_home() / "data" / "jobs.db")
-                    try:
-                        _ensure_resume_col(conn)
+                reason = (getattr(outcome, "reason", "") or "").strip()
+                summary = (getattr(outcome, "summary", "") or "").strip()
+                evidence = (getattr(getattr(outcome, "proof", None), "evidence", "") or "").strip()
+                detail = " — ".join(part for part in (reason, summary or evidence) if part) or status
+                now_ts = datetime.now(UTC).isoformat(timespec="seconds")
+                conn = sqlite3.connect(_home() / "data" / "jobs.db")
+                try:
+                    _ensure_resume_col(conn)
+                    if not is_dry:
+                        if status in STATUSES:
+                            store.set_status(job.id, status, note=detail, reason=reason)
                         if status == "submitted":
-                            now_ts = datetime.now(UTC).isoformat(timespec="seconds")
                             conn.execute(
                                 "UPDATE jobs SET resume_used = ?, sent_at = COALESCE(sent_at, ?) WHERE id = ?",
-                                (cv_pdf.name, now_ts, job.id),
+                                (resume_key, now_ts, job.id),
                             )
                         else:
                             conn.execute("UPDATE jobs SET resume_used = ? WHERE id = ?", (resume_key, job.id))
-                        conn.commit()
-                    finally:
-                        conn.close()
-                _log(f"[{i}/{total}] Finished ({'DRY RUN' if is_dry else 'LIVE'}): {status} - {note}")
+                    else:
+                        if status in ("blocked", "refused", "failed"):
+                            conn.execute(
+                                "UPDATE jobs SET status = ?, note = ?, reason = ?, resume_used = ?, updated = ? WHERE id = ?",
+                                (status, f"[Dry Run] {detail}", reason, resume_key, now_ts, job.id),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE jobs SET note = ?, resume_used = ?, updated = ? WHERE id = ?",
+                                (f"[Dry Run OK] {detail}", resume_key, now_ts, job.id),
+                            )
+                    conn.commit()
+                finally:
+                    conn.close()
+                _log(f"[{i}/{total}] Finished ({'DRY RUN' if is_dry else 'LIVE'}): {status} - {detail}")
             except Exception as exc:  # noqa: BLE001
                 _log(f"[{i}/{total}] Error on {job.company}: {type(exc).__name__}: {exc}")
         _activity["status"] = "batch stopped" if _activity["stop_requested"] else "batch finished"
@@ -902,6 +937,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <th>Company &amp; Role</th>
             <th>Status</th>
             <th>Date Applied</th>
+            <th>Resume</th>
             <th>Update / Notes</th>
             <th style="text-align:right;">Actions</th>
           </tr>
@@ -1103,7 +1139,7 @@ function renderAppliedView() {
 
       const tbody = document.getElementById('tbody');
       if (!data.jobs.length) {
-        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:28px;">No matching jobs found.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:28px;">No matching jobs found.</td></tr>';
         return;
       }
       tbody.innerHTML = data.jobs.map(j => {
@@ -1122,6 +1158,7 @@ function renderAppliedView() {
             <select onchange="updateStatus(decodeURIComponent('${jid}'), this.value, null)">${opts}</select>
           </td>
           <td style="white-space:nowrap;color:var(--muted);">${esc(j.sent_at ? j.sent_at.slice(0,10) : '—')}</td>
+      <td>${resumeCell(j.resume_used)}</td>
       <td>
             <textarea class="note-box" rows="2" placeholder="Add note..."
               onblur="updateStatus(decodeURIComponent('${jid}'), this.closest('tr').querySelector('select').value, this.value)">${esc(noteVal)}</textarea>
@@ -1208,9 +1245,12 @@ function renderAppliedView() {
       pollActivity();
     }
 
-    async function pollActivity() {
+    let wasRunning = false;
+async function pollActivity() {
       const res = await fetch('/api/activity');
       const a = await res.json();
+  if (wasRunning && !a.running) { loadJobs(); }
+  wasRunning = Boolean(a.running);
       const stopBtn = document.getElementById('stopBatchBtn');
       if (stopBtn) stopBtn.style.display = a.running ? 'inline-block' : 'none';
       document.getElementById('act-badge').textContent = a.running
