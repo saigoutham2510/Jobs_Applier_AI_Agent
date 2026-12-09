@@ -17,12 +17,12 @@ KEY_ENV = "GEMINI_API_KEY"
 # Where a person gets a key. A referral link, as the README says: AIHawk gets a share of what is spent through it.
 KEY_URL = "https://aistudio.google.com/apikey"
 # Fills the forms and reads their screenshots. Chosen over z-ai/glm-5.3-flash, which was slower and dearer on the same forms.
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 # For the plan and the other short calls of a search. deepseek-v4.1-flash did not keep the plan's nested schema, and
 # z-ai/glm-5.3-flash was too slow for a search.
-DEFAULT_QUICK_MODEL = "gemini-2.5-flash"
+DEFAULT_QUICK_MODEL = "gemini-3.5-flash-lite"
 # Answers, for each posting, whether it is in line with the candidate, and how sure it is: that is the posting's score.
-DEFAULT_DECISION_MODEL = "gemini-2.5-flash"
+DEFAULT_DECISION_MODEL = "gemini-3.5-flash-lite"
 # The Hugging Face dataset the pipeline publishes to. It was GitHub's releases until 2026-11-08: see pipeline/publish.py.
 # Set in the environment, an application is a trial: the form is filled and the send control named, and nothing is sent, nor
 # counted. Read in one place, so what is sent and what is counted can never disagree about it.
