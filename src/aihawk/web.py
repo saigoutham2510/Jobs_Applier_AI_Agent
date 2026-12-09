@@ -192,6 +192,7 @@ _activity: dict[str, Any] = {
     "dry_run": True,
     "started_at": "",
     "status": "idle",
+    "stop_requested": False,
     "logs": deque(maxlen=80),
 }
 
@@ -253,6 +254,12 @@ class ApplyRequest(BaseModel):
     job_id: str
     dry_run: bool = True
     resume: str = "Sai_Goutham_Goureddy_Resume.pdf"
+
+
+class BatchApplyRequest(BaseModel):
+    dry_run: bool = False
+    resume: str = "Sai_Goutham_Goureddy_Resume.pdf"
+    max_jobs: int = 10
 
 
 class AnswerUpdate(BaseModel):
@@ -496,6 +503,121 @@ async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "Sai_Goutha
             os.environ["AIHAWK_DRY_RUN"] = prev_dry
         _auto_reconcile(force=True)
         _activity["running"] = False
+        _activity["stop_requested"] = False
+
+
+@app.post("/api/jobs/apply-ready")
+async def api_apply_ready(req: BatchApplyRequest) -> dict[str, Any]:
+    if _activity["running"]:
+        raise HTTPException(status_code=409, detail="An application or batch is already running.")
+    store = _store()
+    ready_rows = store.with_status("ready")[: max(1, req.max_jobs)]
+    jobs = [s.job for s in ready_rows]
+    if not jobs:
+        raise HTTPException(status_code=404, detail="No ready jobs to apply.")
+    _activity["running"] = True
+    _activity["stop_requested"] = False
+    _activity["job_id"] = None
+    _activity["company"] = ""
+    _activity["title"] = ""
+    _activity["dry_run"] = req.dry_run
+    _activity["started_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+    _activity["status"] = f"batch 0/{len(jobs)}"
+    _activity["logs"].clear()
+    _log(f"Queued batch ({'DRY RUN' if req.dry_run else 'LIVE'}): {len(jobs)} ready jobs using {req.resume}")
+    asyncio.create_task(_run_batch_apply_task(jobs, req.dry_run, req.resume))
+    return {"ok": True, "count": len(jobs), "mode": "DRY RUN" if req.dry_run else "LIVE APPLY"}
+
+
+@app.post("/api/jobs/stop-batch")
+def api_stop_batch() -> dict[str, Any]:
+    _activity["stop_requested"] = True
+    _log("Stop requested — will stop after current job.")
+    return {"ok": True}
+
+
+async def _run_batch_apply_task(jobs: list[Job], is_dry: bool, resume_name: str) -> None:
+    prev_dry = os.environ.get("AIHAWK_DRY_RUN")
+    try:
+        if is_dry:
+            os.environ["AIHAWK_DRY_RUN"] = "1"
+        else:
+            os.environ.pop("AIHAWK_DRY_RUN", None)
+        os.environ.setdefault("DISPLAY", ":1")
+
+        from aihawk.apply import apply_to_job
+
+        cfg = load_config(_home())
+        client = make_client(cfg)
+        store = _store()
+        cv_text = cfg.cv.read_text(encoding="utf-8") if cfg.cv.is_file() else ""
+        selected_pdf = Path("my_profile") / Path(resume_name).name
+        if selected_pdf.is_file():
+            cv_pdf = selected_pdf.resolve()
+        else:
+            cv_pdf = cfg.data_dir / "cvs" / "original-cv.pdf"
+            if not cv_pdf.is_file():
+                fallback = Path("my_profile/Sai_Goutham_Goureddy_Resume.pdf").resolve()
+                if fallback.is_file():
+                    cv_pdf = fallback
+        _log(f"Batch using resume: {cv_pdf.name}")
+
+        total = len(jobs)
+        for i, job in enumerate(jobs, 1):
+            if _activity["stop_requested"]:
+                _log("Batch stopped by user.")
+                break
+            _activity["job_id"] = job.id
+            _activity["company"] = job.company
+            _activity["title"] = job.title
+            _activity["status"] = f"batch {i}/{total}"
+            _log(f"[{i}/{total}] Starting {'DRY RUN' if is_dry else 'LIVE'}: {job.company} — {job.title}")
+            try:
+                outcome = await apply_to_job(
+                    client=client,
+                    model=cfg.model,
+                    job=job,
+                    cv_text=cv_text,
+                    cv_pdf=cv_pdf,
+                    answers=store.answers(),
+                    data_dir=cfg.data_dir,
+                    profile=cfg.browser_profile,
+                    guidance="Work authorization: H-1B with approved I-140. Clearly state in form/notes that H-1B transfer and future visa sponsorship are required. If the posting explicitly states no visa sponsorship or requires US citizenship/clearance, stop and do not submit.",
+                )
+                status = getattr(outcome, "status", "done")
+                note = getattr(outcome, "note", "")
+                if not is_dry:
+                    if status in STATUSES:
+                        store.set_status(job.id, status, note=note)
+                    conn = sqlite3.connect(_home() / "data" / "jobs.db")
+                    try:
+                        _ensure_resume_col(conn)
+                        if status == "submitted":
+                            now_ts = datetime.now(UTC).isoformat(timespec="seconds")
+                            conn.execute(
+                                "UPDATE jobs SET resume_used = ?, sent_at = COALESCE(sent_at, ?) WHERE id = ?",
+                                (cv_pdf.name, now_ts, job.id),
+                            )
+                        else:
+                            conn.execute("UPDATE jobs SET resume_used = ? WHERE id = ?", (cv_pdf.name, job.id))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                _log(f"[{i}/{total}] Finished ({'DRY RUN' if is_dry else 'LIVE'}): {status} - {note}")
+            except Exception as exc:  # noqa: BLE001
+                _log(f"[{i}/{total}] Error on {job.company}: {type(exc).__name__}: {exc}")
+        _activity["status"] = "batch stopped" if _activity["stop_requested"] else "batch finished"
+    except Exception as exc:  # noqa: BLE001
+        _activity["status"] = f"error: {type(exc).__name__}"
+        _log(f"Batch error: {exc}")
+    finally:
+        if prev_dry is None:
+            os.environ.pop("AIHAWK_DRY_RUN", None)
+        else:
+            os.environ["AIHAWK_DRY_RUN"] = prev_dry
+        _auto_reconcile(force=True)
+        _activity["running"] = False
+        _activity["stop_requested"] = False
 
 
 @app.get("/api/activity")
@@ -758,7 +880,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="table-wrap">
+    <div id="readyBatchBar" class="card" style="display:none;margin-bottom:12px;padding:12px 16px;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-color:rgba(59,130,246,0.45);background:rgba(59,130,246,0.08);">
+        <span style="font-size:13px;font-weight:600;">Ready Batch Actions (uses selected resume in top bar):</span>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button class="btn-sm" onclick="runApplyAllReady(true)">Dry Run All Ready</button>
+          <button class="btn-sm btn-success" onclick="runApplyAllReady(false)">Apply All Ready</button>
+          <button id="stopBatchBtn" class="btn-sm" style="display:none;border-color:var(--danger);color:#f87171;" onclick="stopBatch()">Stop Batch</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
       <table>
         <thead>
           <tr>
@@ -933,9 +1064,12 @@ function renderAppliedView() {
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
+    let lastReadyCount = 0;
     async function loadJobs() {
       const q = document.getElementById('search').value;
       const st = document.getElementById('statusFilter').value;
+      const rbb = document.getElementById('readyBatchBar');
+      if (rbb) rbb.style.display = (currentTab === 'ready' || st === 'ready') ? 'flex' : 'none';
       const directOnly = document.getElementById('directOnly').checked;
       const res = await fetch(`/api/jobs?tab=${encodeURIComponent(currentTab)}&status=${encodeURIComponent(st)}&q=${encodeURIComponent(q)}&direct_only=${directOnly}`);
       const data = await res.json();
@@ -948,6 +1082,7 @@ function renderAppliedView() {
       document.getElementById('k-interview').textContent = data.kpis.interview_offer;
       document.getElementById('k-blocked').textContent = data.kpis.blocked;
       document.getElementById('k-closed').textContent = data.kpis.closed_rejected;
+      lastReadyCount = data.kpis.ready || 0;
       document.getElementById('k-ready').textContent = data.kpis.ready;
       document.getElementById('k-skipped').textContent = data.kpis.skipped;
 
@@ -1033,9 +1168,36 @@ function renderAppliedView() {
   sel.innerHTML = list.map(r => `<option value="${esc(r)}">${esc(fmtResume(r))}</option>`).join('');
     }
 
+    async function runApplyAllReady(dryRun) {
+      const resume = document.getElementById('resumeSelect').value;
+      if (!dryRun) {
+        const cntText = lastReadyCount ? (lastReadyCount + ' ') : '';
+        if (!confirm('Apply LIVE to ' + cntText + 'Ready jobs using ' + resume + '?')) return;
+      }
+      const res = await fetch('/api/jobs/apply-ready', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({dry_run: dryRun, resume: resume, max_jobs: 10})
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || 'Could not start Ready batch.');
+        return;
+      }
+      pollActivity();
+      loadJobs();
+    }
+
+    async function stopBatch() {
+      await fetch('/api/jobs/stop-batch', { method: 'POST' });
+      pollActivity();
+    }
+
     async function pollActivity() {
       const res = await fetch('/api/activity');
       const a = await res.json();
+      const stopBtn = document.getElementById('stopBatchBtn');
+      if (stopBtn) stopBtn.style.display = a.running ? 'inline-block' : 'none';
       document.getElementById('act-badge').textContent = a.running
         ? `Running (${a.dry_run ? 'DRY RUN' : 'LIVE'}): ${a.company}`
         : `Status: ${a.status}`;
