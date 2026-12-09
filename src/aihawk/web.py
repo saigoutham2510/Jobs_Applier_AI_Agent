@@ -38,6 +38,68 @@ STATUSES = [
     "failed",
 ]
 
+# IT consulting, staffing, and non-direct-client firms to exclude when "Direct Clients Only" is enabled
+BLOCKED_COMPANIES = (
+    "ibm",
+    "tcs",
+    "tata consultancy",
+    "infosys",
+    "capgemini",
+    "wipro",
+    "cognizant",
+    "hcl",
+    "tech mahindra",
+    "accenture",
+    "deloitte",
+    "ltimindtree",
+    "mindtree",
+    "mphasis",
+    "ntt data",
+    "epam",
+    "luxoft",
+    "softtek",
+    "revature",
+    "nanosoft",
+    "ahon",
+    "24-mag",
+    "teksystems",
+    "randstad",
+    "robert half",
+    "insight global",
+    "apex systems",
+    "kforce",
+    "cybercoders",
+    "staffing",
+    "consulting",
+    "consultancy",
+    "talent page",
+)
+
+# Non-target role keywords to filter out in Direct/Clean mode
+EXCLUDED_TITLE_WORDS = (
+    "rust",
+    "gpu programming",
+    "maintenance",
+    "embedded",
+    "firmware",
+    "c++",
+    ".net",
+    "ruby",
+    "php",
+    "ios ",
+    "android",
+)
+
+
+def _is_blocked_company(company: str) -> bool:
+    low = (company or "").lower()
+    return any(tok in low for tok in BLOCKED_COMPANIES)
+
+
+def _is_excluded_title(title: str) -> bool:
+    low = (title or "").lower()
+    return any(tok in low for tok in EXCLUDED_TITLE_WORDS)
+
 app = FastAPI(title="AIHawk Job Agent Dashboard")
 
 # Live background task state (single active browser apply job at a time)
@@ -119,13 +181,25 @@ class AnswerUpdate(BaseModel):
 def api_jobs(
     q: str = Query("", description="Search query"),
     tab: str = Query("all", description="Filter tab"),
+    direct_only: bool = Query(True, description="Exclude staffing/consulting/blocked companies and non-target stacks"),
     limit: int = Query(250, ge=1, le=2000),
 ) -> dict[str, Any]:
-    rows = _query_jobs()
+    raw_rows = _query_jobs()
+    hidden_count = 0
+    if direct_only:
+        rows = [
+            r
+            for r in raw_rows
+            if not _is_blocked_company(r.get("company") or "") and not _is_excluded_title(r.get("title") or "")
+        ]
+        hidden_count = len(raw_rows) - len(rows)
+    else:
+        rows = raw_rows
 
-    # Compute KPIs across all jobs
+    # Compute KPIs across active jobs
     kpis = {
         "total": len(rows),
+        "hidden": hidden_count,
         "high_match": sum(1 for r in rows if (r.get("score") or 0) >= 4.5),
         "applied": sum(1 for r in rows if r["status"] in ("submitted", "unconfirmed")),
         "interview_offer": sum(1 for r in rows if r["status"] in ("interview", "offer")),
@@ -494,7 +568,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button class="tab" data-tab="blocked" onclick="setTab('blocked', this)">Blocked</button>
         <button class="tab" data-tab="closed" onclick="setTab('closed', this)">Closed / Rejected</button>
       </div>
-      <input id="search" placeholder="Search company, role, location, notes..." oninput="loadJobs()" style="min-width:260px;" />
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <label style="display:inline-flex; align-items:center; gap:6px; font-size:12.5px; cursor:pointer; user-select:none;">
+          <input type="checkbox" id="directOnly" checked onchange="loadJobs()" />
+          <span>Direct Clients Only <span id="hidden-badge" class="meta"></span></span>
+        </label>
+        <input id="search" placeholder="Search company, role, location, notes..." oninput="loadJobs()" style="min-width:260px;" />
+      </div>
     </div>
 
     <div class="table-wrap">
@@ -550,9 +630,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     async function loadJobs() {
       const q = document.getElementById('search').value;
-      const res = await fetch(`/api/jobs?tab=${encodeURIComponent(currentTab)}&q=${encodeURIComponent(q)}`);
+      const directOnly = document.getElementById('directOnly').checked;
+      const res = await fetch(`/api/jobs?tab=${encodeURIComponent(currentTab)}&q=${encodeURIComponent(q)}&direct_only=${directOnly}`);
       const data = await res.json();
       allStatuses = data.statuses || [];
+      document.getElementById('hidden-badge').textContent = data.kpis.hidden ? `(${data.kpis.hidden} consulting/non-target hidden)` : '';
       document.getElementById('k-total').textContent = data.kpis.total;
       document.getElementById('k-high').textContent = data.kpis.high_match;
       document.getElementById('k-applied').textContent = data.kpis.applied;
