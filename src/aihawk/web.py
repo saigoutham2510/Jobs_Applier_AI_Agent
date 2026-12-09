@@ -191,7 +191,8 @@ def api_jobs(
         rows = [
             r
             for r in raw_rows
-            if not _is_blocked_company(r.get("company") or "") and not _is_excluded_title(r.get("title") or "")
+            if r["status"] in ("submitted", "unconfirmed", "interview", "offer", "rejected", "closed", "moved", "blocked")
+            or (not _is_blocked_company(r.get("company") or "") and not _is_excluded_title(r.get("title") or ""))
         ]
         hidden_count = len(raw_rows) - len(rows)
     else:
@@ -213,7 +214,7 @@ def api_jobs(
     if tab == "top":
         filtered = [r for r in rows if (r.get("score") or 0) >= 4.5 and r["status"] in ("new", "scored", "review", "ready")]
     elif tab == "applied":
-        filtered = [r for r in rows if r["status"] in ("submitted", "unconfirmed")]
+        filtered = [r for r in rows if r["status"] in ("submitted", "unconfirmed", "interview", "offer")]
     elif tab == "interview":
         filtered = [r for r in rows if r["status"] in ("interview", "offer")]
     elif tab == "blocked":
@@ -502,6 +503,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .controls { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
     .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
     .tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .view-bar { display: flex; gap: 8px; margin-bottom: 16px; }
+    .view-btn { padding: 9px 16px; font-size: 13.5px; border-radius: 8px; }
+    .view-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .badge-cnt { background: rgba(255,255,255,0.18); padding: 1px 7px; border-radius: 99px; font-size: 11.5px; }
     .table-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     th { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
@@ -541,6 +546,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
+    <div class="view-bar">
+      <button id="viewQueueBtn" class="view-btn active" onclick="switchView('queue')">Job Queue</button>
+      <button id="viewAppliedBtn" class="view-btn" onclick="switchView('applied')">Applied Jobs Tracker <span id="nav-applied-cnt" class="badge-cnt">0</span></button>
+    </div>
+
     <div class="kpis">
       <div class="card"><div class="kpi-label">Total Jobs in Queue</div><div class="kpi-val" id="k-total">—</div></div>
       <div class="card"><div class="kpi-label">Top Matches (≥ 4.5)</div><div class="kpi-val c-blue" id="k-high">—</div></div>
@@ -550,6 +560,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="card"><div class="kpi-label">Closed / Rejected</div><div class="kpi-val c-red" id="k-closed">—</div></div>
     </div>
 
+    <div id="queueView">
     <div class="grid-2">
       <div class="card">
         <div style="font-weight:600;">Add Company / Position URL Directly</div>
@@ -605,6 +616,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <tbody id="tbody"></tbody>
       </table>
     </div>
+    </div>
+
+    <div id="appliedView" style="display:none;">
+      <div class="controls">
+        <div style="font-weight:700; font-size:15px;">Submitted &amp; Applied Positions</div>
+        <input id="appliedSearch" placeholder="Search applied company, role, notes..." oninput="renderAppliedView()" style="min-width:260px;" />
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Date Applied</th>
+              <th>Company &amp; Role</th>
+              <th>Status</th>
+              <th>Outcome / Recruiter Notes</th>
+              <th style="text-align:right;">Position Link</th>
+            </tr>
+          </thead>
+          <tbody id="appliedBody"></tbody>
+        </table>
+      </div>
+    </div>
   </div>
 
   <div id="profileModal" class="modal-bg" onclick="if(event.target===this)this.style.display='none'">
@@ -619,7 +652,65 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <script>
     let currentTab = 'all';
+    let currentView = 'queue';
     let allStatuses = [];
+    let appliedCache = [];
+
+    function switchView(v) {
+      currentView = v;
+      document.getElementById('queueView').style.display = v === 'queue' ? 'block' : 'none';
+      document.getElementById('appliedView').style.display = v === 'applied' ? 'block' : 'none';
+      document.getElementById('viewQueueBtn').classList.toggle('active', v === 'queue');
+      document.getElementById('viewAppliedBtn').classList.toggle('active', v === 'applied');
+      if (v === 'applied') loadAppliedView();
+    }
+
+    async function loadAppliedView() {
+      const res = await fetch('/api/jobs?tab=applied&direct_only=false&limit=500');
+      const data = await res.json();
+      allStatuses = data.statuses || allStatuses;
+      appliedCache = data.jobs || [];
+      renderAppliedView();
+    }
+
+    function renderAppliedView() {
+      const needle = (document.getElementById('appliedSearch').value || '').trim().toLowerCase();
+      const rows = appliedCache.filter(j =>
+        !needle ||
+        (j.company || '').toLowerCase().includes(needle) ||
+        (j.title || '').toLowerCase().includes(needle) ||
+        (j.location || '').toLowerCase().includes(needle) ||
+        (j.note || '').toLowerCase().includes(needle)
+      );
+      const body = document.getElementById('appliedBody');
+      if (!rows.length) {
+        body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:28px;">No applied jobs yet.</td></tr>';
+        return;
+      }
+      body.innerHTML = rows.map(j => {
+        const opts = allStatuses.map(st => `<option value="${st}" ${j.status === st ? 'selected' : ''}>${st}</option>`).join('');
+        const noteVal = j.note || j.verdict_evidence || '';
+        const dt = (j.sent_at || j.updated || '').slice(0, 10) || '—';
+        const jid = encodeURIComponent(j.id);
+        return `<tr>
+          <td style="white-space:nowrap;color:var(--muted);">${esc(dt)}</td>
+          <td>
+            <a class="role-link" href="${esc(j.url)}" target="_blank">${esc(j.title)}</a>
+            <div class="meta">${esc(j.company)} · ${esc(j.location || 'US')}</div>
+          </td>
+          <td>
+            <select onchange="updateStatus(decodeURIComponent('${jid}'), this.value, null)">${opts}</select>
+          </td>
+          <td>
+            <input class="note-input" style="width:260px;" value="${esc(noteVal)}" placeholder="Recruiter update, closed, moved..."
+              onblur="updateStatus(decodeURIComponent('${jid}'), this.closest('tr').querySelector('select').value, this.value)" />
+          </td>
+          <td style="text-align:right;white-space:nowrap;">
+            <a class="btn btn-sm" href="${esc(j.url)}" target="_blank">Open Posting</a>
+          </td>
+        </tr>`;
+      }).join('');
+    }
 
     // Point Live Firefox button to port 6080 (works on Codespaces *.app.github.dev and localhost)
     (function setupVncLink() {
@@ -652,6 +743,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById('k-total').textContent = data.kpis.total;
       document.getElementById('k-high').textContent = data.kpis.high_match;
       document.getElementById('k-applied').textContent = data.kpis.applied;
+      document.getElementById('nav-applied-cnt').textContent = data.kpis.applied + data.kpis.interview_offer;
       document.getElementById('k-interview').textContent = data.kpis.interview_offer;
       document.getElementById('k-blocked').textContent = data.kpis.blocked;
       document.getElementById('k-closed').textContent = data.kpis.closed_rejected;
@@ -695,6 +787,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         body: JSON.stringify({job_id: jobId, status, note})
       });
       loadJobs();
+      if (currentView === 'applied') loadAppliedView();
     }
 
     async function addJob() {
