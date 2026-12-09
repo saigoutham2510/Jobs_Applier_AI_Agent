@@ -34,6 +34,7 @@ STATUSES = [
     "closed",
     "moved",
     "blocked",
+    "skipped",
     "refused",
     "failed",
 ]
@@ -192,7 +193,7 @@ def api_jobs(
         rows = [
             r
             for r in raw_rows
-            if r["status"] in ("submitted", "unconfirmed", "interview", "offer", "rejected", "closed", "moved", "blocked")
+            if r["status"] in ("submitted", "unconfirmed", "interview", "offer", "rejected", "closed", "moved", "blocked", "skipped")
             or (not _is_blocked_company(r.get("company") or "") and not _is_excluded_title(r.get("title") or ""))
         ]
         hidden_count = len(raw_rows) - len(rows)
@@ -220,6 +221,10 @@ def api_jobs(
         filtered = [r for r in rows if r["status"] in ("interview", "offer")]
     elif tab == "blocked":
         filtered = [r for r in rows if r["status"] in ("blocked", "refused", "failed")]
+    elif tab == "ready":
+        filtered = [r for r in rows if r["status"] == "ready"]
+    elif tab == "skipped":
+        filtered = [r for r in rows if r["status"] == "skipped"]
     elif tab == "closed":
         filtered = [r for r in rows if r["status"] in ("rejected", "closed", "moved")]
 
@@ -603,9 +608,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="tabs">
         <button class="tab active" data-tab="all" onclick="setTab('all', this)">All</button>
         <button class="tab" data-tab="top" onclick="setTab('top', this)">Top Matches (≥4.5)</button>
+      <button class="tab" data-tab="ready" onclick="setTab('ready', this)">Ready</button>
         <button class="tab" data-tab="applied" onclick="setTab('applied', this)">Applied</button>
         <button class="tab" data-tab="interview" onclick="setTab('interview', this)">Interview / Offer</button>
         <button class="tab" data-tab="blocked" onclick="setTab('blocked', this)">Blocked</button>
+      <button class="tab" data-tab="skipped" onclick="setTab('skipped', this)">Skipped</button>
         <button class="tab" data-tab="closed" onclick="setTab('closed', this)">Closed / Rejected</button>
       </div>
       <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
@@ -619,6 +626,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <option value="interview">Status: interview</option>
           <option value="offer">Status: offer</option>
           <option value="blocked">Status: blocked</option>
+        <option value="skipped">Status: skipped</option>
           <option value="rejected">Status: rejected</option>
           <option value="closed">Status: closed</option>
           <option value="moved">Status: moved</option>
