@@ -1,0 +1,682 @@
+"""AIHawk Web Dashboard: interactive apply queue, tracker, CSV export, and live Firefox launcher."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import os
+import sqlite3
+from collections import deque
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse, PlainTextResponse
+from pydantic import BaseModel
+
+from aihawk.config import default_home, load_config
+from aihawk.database import Job
+from aihawk.llm import make_client
+from aihawk.store import Store
+
+STATUSES = [
+    "new",
+    "scored",
+    "review",
+    "ready",
+    "submitted",
+    "unconfirmed",
+    "interview",
+    "offer",
+    "rejected",
+    "closed",
+    "moved",
+    "blocked",
+    "refused",
+    "failed",
+]
+
+app = FastAPI(title="AIHawk Job Agent Dashboard")
+
+# Live background task state (single active browser apply job at a time)
+_activity: dict[str, Any] = {
+    "running": False,
+    "job_id": None,
+    "company": "",
+    "title": "",
+    "dry_run": True,
+    "started_at": "",
+    "status": "idle",
+    "logs": deque(maxlen=80),
+}
+
+
+def _home() -> Path:
+    return default_home().resolve()
+
+
+def _store() -> Store:
+    return Store(_home() / "data" / "jobs.db")
+
+
+def _log(msg: str) -> None:
+    ts = datetime.now(UTC).strftime("%H:%M:%S")
+    _activity["logs"].append(f"[{ts}] {msg}")
+
+
+def _query_jobs() -> list[dict[str, Any]]:
+    db_path = _home() / "data" / "jobs.db"
+    if not db_path.is_file():
+        return []
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, company, title, location, url, apply_url, status, score,
+                   note, sent_at, final_url, verdict, verdict_evidence, updated, reason
+            FROM jobs
+            ORDER BY
+                CASE WHEN status IN ('submitted','unconfirmed','interview','offer') THEN 0
+                     WHEN score IS NOT NULL THEN 1
+                     ELSE 2 END,
+                COALESCE(score, -1) DESC,
+                updated DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+class StatusUpdate(BaseModel):
+    job_id: str
+    status: str
+    note: str | None = None
+
+
+class AddJobRequest(BaseModel):
+    company: str
+    title: str
+    url: str
+    location: str = "United States"
+    description: str = ""
+
+
+class ApplyRequest(BaseModel):
+    job_id: str
+    dry_run: bool = True
+
+
+class AnswerUpdate(BaseModel):
+    name: str
+    value: str
+
+
+@app.get("/api/jobs")
+def api_jobs(
+    q: str = Query("", description="Search query"),
+    tab: str = Query("all", description="Filter tab"),
+    limit: int = Query(250, ge=1, le=2000),
+) -> dict[str, Any]:
+    rows = _query_jobs()
+
+    # Compute KPIs across all jobs
+    kpis = {
+        "total": len(rows),
+        "high_match": sum(1 for r in rows if (r.get("score") or 0) >= 4.5),
+        "applied": sum(1 for r in rows if r["status"] in ("submitted", "unconfirmed")),
+        "interview_offer": sum(1 for r in rows if r["status"] in ("interview", "offer")),
+        "blocked": sum(1 for r in rows if r["status"] in ("blocked", "refused", "failed")),
+        "closed_rejected": sum(1 for r in rows if r["status"] in ("rejected", "closed", "moved")),
+    }
+
+    # Filter by tab
+    filtered = rows
+    if tab == "top":
+        filtered = [r for r in rows if (r.get("score") or 0) >= 4.5 and r["status"] in ("new", "scored", "review", "ready")]
+    elif tab == "applied":
+        filtered = [r for r in rows if r["status"] in ("submitted", "unconfirmed")]
+    elif tab == "interview":
+        filtered = [r for r in rows if r["status"] in ("interview", "offer")]
+    elif tab == "blocked":
+        filtered = [r for r in rows if r["status"] in ("blocked", "refused", "failed")]
+    elif tab == "closed":
+        filtered = [r for r in rows if r["status"] in ("rejected", "closed", "moved")]
+
+    # Search filter
+    needle = q.strip().lower()
+    if needle:
+        filtered = [
+            r
+            for r in filtered
+            if needle in (r.get("company") or "").lower()
+            or needle in (r.get("title") or "").lower()
+            or needle in (r.get("location") or "").lower()
+            or needle in (r.get("note") or "").lower()
+            or needle in (r.get("status") or "").lower()
+        ]
+
+    return {
+        "kpis": kpis,
+        "total_filtered": len(filtered),
+        "jobs": filtered[:limit],
+        "statuses": STATUSES,
+    }
+
+
+@app.post("/api/jobs/status")
+def api_update_status(req: StatusUpdate) -> dict[str, Any]:
+    if req.status not in STATUSES:
+        raise HTTPException(status_code=400, detail=f"Invalid status: {req.status}")
+    db_path = _home() / "data" / "jobs.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        now = datetime.now(UTC).isoformat(timespec="seconds")
+        if req.note is not None:
+            cur = conn.execute(
+                "UPDATE jobs SET status = ?, note = ?, updated = ? WHERE id = ?",
+                (req.status, req.note, now, req.job_id),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE jobs SET status = ?, updated = ? WHERE id = ?",
+                (req.status, now, req.job_id),
+            )
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+@app.post("/api/jobs/add")
+def api_add_job(req: AddJobRequest) -> dict[str, Any]:
+    url = req.url.strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="URL must start with http:// or https://")
+    db_path = _home() / "data" / "jobs.db"
+    store = _store()
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO jobs (id, company, title, location, url, apply_url, description, status, score, lexical, note, first_seen, updated, key)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', 5.0, 1.0, 'Added manually via Web UI', ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                company = excluded.company,
+                title = excluded.title,
+                location = excluded.location,
+                updated = excluded.updated
+            """,
+            (url, req.company.strip(), req.title.strip(), req.location.strip(), url, url, req.description.strip(), now, now, url),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _ = store
+    _log(f"Added job: {req.company} — {req.title}")
+    return {"ok": True, "id": url}
+
+
+@app.post("/api/jobs/apply")
+async def api_apply_job(req: ApplyRequest) -> dict[str, Any]:
+    if _activity["running"]:
+        raise HTTPException(status_code=409, detail="Another application is already running.")
+
+    store = _store()
+    stored = store.get(req.job_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    _activity.update(
+        {
+            "running": True,
+            "job_id": req.job_id,
+            "company": stored.job.company,
+            "title": stored.job.title,
+            "dry_run": req.dry_run,
+            "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "status": "running",
+        }
+    )
+    mode = "DRY RUN" if req.dry_run else "LIVE APPLY"
+    _log(f"Starting {mode}: {stored.job.company} — {stored.job.title}")
+
+    asyncio.create_task(_run_apply_task(stored.job, req.dry_run))
+    return {"ok": True, "mode": mode}
+
+
+async def _run_apply_task(job: Job, is_dry: bool) -> None:
+    prev_dry = os.environ.get("AIHAWK_DRY_RUN")
+    try:
+        if is_dry:
+            os.environ["AIHAWK_DRY_RUN"] = "1"
+        else:
+            os.environ.pop("AIHAWK_DRY_RUN", None)
+        os.environ.setdefault("DISPLAY", ":1")
+
+        from aihawk.apply import apply_to_job
+
+        cfg = load_config(_home())
+        client = make_client(cfg)
+        store = _store()
+        cv_text = cfg.cv.read_text(encoding="utf-8") if cfg.cv.is_file() else ""
+        cv_pdf = cfg.data_dir / "cvs" / "original-cv.pdf"
+        if not cv_pdf.is_file():
+            fallback = Path("my_profile/Sai_Goutham_Goureddy_Master_ATS.pdf").resolve()
+            if fallback.is_file():
+                cv_pdf = fallback
+
+        _log(f"Launching Firefox on {os.environ.get('DISPLAY')} for {job.url}")
+        outcome = await apply_to_job(
+            client=client,
+            model=cfg.model,
+            job=job,
+            cv_text=cv_text,
+            answers=store.answers_text(),
+            cv_file=cv_pdf,
+            data_dir=cfg.data_dir,
+            profile=cfg.browser_profile,
+        )
+        status = getattr(outcome, "status", "done")
+        note = getattr(outcome, "note", "")
+        if not is_dry and status in STATUSES:
+            store.set_status(job.id, status, note=note)
+        _activity["status"] = f"finished ({status})"
+        _log(f"Completed ({'DRY RUN' if is_dry else 'LIVE'}): {status} — {note}")
+    except Exception as exc:  # noqa: BLE001
+        _activity["status"] = f"error: {type(exc).__name__}"
+        _log(f"Error: {exc}")
+    finally:
+        if prev_dry is None:
+            os.environ.pop("AIHAWK_DRY_RUN", None)
+        else:
+            os.environ["AIHAWK_DRY_RUN"] = prev_dry
+        _activity["running"] = False
+
+
+@app.get("/api/activity")
+def api_activity() -> dict[str, Any]:
+    return {
+        "running": _activity["running"],
+        "job_id": _activity["job_id"],
+        "company": _activity["company"],
+        "title": _activity["title"],
+        "dry_run": _activity["dry_run"],
+        "started_at": _activity["started_at"],
+        "status": _activity["status"],
+        "logs": list(_activity["logs"]),
+    }
+
+
+@app.get("/api/profile")
+def api_profile() -> dict[str, Any]:
+    cfg = load_config(_home())
+    store = _store()
+    answers = {k: v for k, v in store.answers().items() if k != "account_password"}
+    return {
+        "goals": cfg.goals,
+        "model": cfg.model,
+        "max_age_days": cfg.max_age_days,
+        "countries": list(cfg.filters.countries),
+        "exclude": list(cfg.filters.exclude),
+        "key_configured": bool(cfg.api_key()),
+        "answers": answers,
+    }
+
+
+@app.post("/api/profile/answer")
+def api_set_answer(req: AnswerUpdate) -> dict[str, Any]:
+    store = _store()
+    store.set_answer(req.name.strip(), req.value)
+    return {"ok": True}
+
+
+@app.get("/api/export.csv")
+def api_export_csv() -> PlainTextResponse:
+    rows = _query_jobs()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["Company", "Role", "Location", "Score", "Status", "Date Applied", "Position URL", "Notes / Verdict", "Final URL"])
+    for r in rows:
+        writer.writerow(
+            [
+                r.get("company") or "",
+                r.get("title") or "",
+                r.get("location") or "",
+                r.get("score") if r.get("score") is not None else "",
+                r.get("status") or "",
+                r.get("sent_at") or "",
+                r.get("url") or "",
+                r.get("verdict_evidence") or r.get("note") or "",
+                r.get("final_url") or "",
+            ]
+        )
+    return PlainTextResponse(
+        buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="aihawk_applications.csv"'},
+    )
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AIHawk — Job Agent Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1120; --card: #111827; --border: #1f2937; --fg: #f8fafc; --muted: #94a3b8;
+      --primary: #3b82f6; --primary-hover: #2563eb; --success: #22c55e; --warn: #f59e0b; --danger: #ef4444;
+      --hover: #1e293b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 20px; background: var(--bg); color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 14px;
+    }
+    .wrap { max-width: 1280px; margin: 0 auto; }
+    .header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 21px; }
+    .sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    button, .btn {
+      padding: 7px 12px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--card); color: var(--fg); font-size: 12.5px; font-weight: 600;
+      cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    }
+    button:hover, .btn:hover { background: var(--hover); }
+    .btn-primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-success { background: #166534; border-color: #16a34a; color: #fff; }
+    .btn-sm { padding: 4px 8px; font-size: 11.5px; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .kpi-label { font-size: 12px; color: var(--muted); }
+    .kpi-val { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .c-blue { color: #60a5fa; } .c-green { color: #4ade80; } .c-amber { color: #fbbf24; } .c-red { color: #f87171; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+    .form-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+    input, select {
+      padding: 7px 10px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--fg); font-size: 12.5px;
+    }
+    .grow { flex: 1; min-width: 150px; }
+    .controls { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .table-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+    td { padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    tbody tr:hover { background: var(--hover); }
+    .score { display: inline-block; padding: 2px 8px; border-radius: 99px; font-weight: 700; font-size: 11.5px; background: #1e3a8a; color: #bfdbfe; }
+    .score-hi { background: #14532d; color: #86efac; }
+    .role-link { color: var(--fg); font-weight: 600; text-decoration: none; }
+    .role-link:hover { color: #60a5fa; text-decoration: underline; }
+    .meta { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+    .log-box {
+      background: #020617; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; font-family: ui-monospace, Menlo, monospace; font-size: 11.5px;
+      color: #cbd5e1; height: 115px; overflow-y: auto; white-space: pre-wrap; margin-top: 8px;
+    }
+    .note-input { width: 190px; font-size: 11.5px; padding: 4px 7px; }
+    .modal-bg {
+      display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.7);
+      align-items: center; justify-content: center; z-index: 50; padding: 20px;
+    }
+    .modal { background: var(--card); border: 1px solid var(--border); border-radius: 12px; max-width: 680px; width: 100%; max-height: 85vh; overflow-y: auto; padding: 18px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <h1>AIHawk — Job Agent Dashboard</h1>
+        <div class="sub">Gemini-powered job tracker, company queue &amp; live Firefox apply agent</div>
+      </div>
+      <div class="btn-row">
+        <a id="vncBtn" class="btn btn-primary" href="#" target="_blank">Live Firefox (noVNC)</a>
+        <a class="btn" href="/api/export.csv">Export CSV (Drive Tracker)</a>
+        <button onclick="openProfile()">Profile &amp; Answers</button>
+        <button onclick="loadJobs()">Refresh</button>
+      </div>
+    </div>
+
+    <div class="kpis">
+      <div class="card"><div class="kpi-label">Total Jobs in Queue</div><div class="kpi-val" id="k-total">—</div></div>
+      <div class="card"><div class="kpi-label">Top Matches (≥ 4.5)</div><div class="kpi-val c-blue" id="k-high">—</div></div>
+      <div class="card"><div class="kpi-label">Applied</div><div class="kpi-val c-green" id="k-applied">—</div></div>
+      <div class="card"><div class="kpi-label">Interview / Offer</div><div class="kpi-val c-green" id="k-interview">—</div></div>
+      <div class="card"><div class="kpi-label">Blocked / Needs You</div><div class="kpi-val c-amber" id="k-blocked">—</div></div>
+      <div class="card"><div class="kpi-label">Closed / Rejected</div><div class="kpi-val c-red" id="k-closed">—</div></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div style="font-weight:600;">Add Company / Position URL Directly</div>
+        <div class="sub">Paste any company job posting URL to track &amp; apply via Firefox</div>
+        <div class="form-row">
+          <input id="add-company" class="grow" placeholder="Company (e.g. Stripe)" />
+          <input id="add-title" class="grow" placeholder="Role (e.g. Senior Backend Java Engineer)" />
+        </div>
+        <div class="form-row">
+          <input id="add-url" class="grow" placeholder="https://company.com/careers/job/..." />
+          <input id="add-loc" style="width:150px;" value="United States" placeholder="Location" />
+          <button class="btn-primary" onclick="addJob()">Add to Queue</button>
+        </div>
+      </div>
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <div style="font-weight:600;">Live Agent Activity</div>
+          <span id="act-badge" class="meta">Idle</span>
+        </div>
+        <div id="act-logs" class="log-box">Ready. Click "Dry Run" on any job to test form filling without submitting.</div>
+      </div>
+    </div>
+
+    <div class="controls">
+      <div class="tabs">
+        <button class="tab active" data-tab="all" onclick="setTab('all', this)">All</button>
+        <button class="tab" data-tab="top" onclick="setTab('top', this)">Top Matches (≥4.5)</button>
+        <button class="tab" data-tab="applied" onclick="setTab('applied', this)">Applied</button>
+        <button class="tab" data-tab="interview" onclick="setTab('interview', this)">Interview / Offer</button>
+        <button class="tab" data-tab="blocked" onclick="setTab('blocked', this)">Blocked</button>
+        <button class="tab" data-tab="closed" onclick="setTab('closed', this)">Closed / Rejected</button>
+      </div>
+      <input id="search" placeholder="Search company, role, location, notes..." oninput="loadJobs()" style="min-width:260px;" />
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Score</th>
+            <th>Company &amp; Role</th>
+            <th>Status</th>
+            <th>Update / Notes</th>
+            <th style="text-align:right;">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="profileModal" class="modal-bg" onclick="if(event.target===this)this.style.display='none'">
+    <div class="modal">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+        <h2 style="margin:0; font-size:17px;">Saved Profile &amp; Application Answers</h2>
+        <button onclick="document.getElementById('profileModal').style.display='none'">Close</button>
+      </div>
+      <div id="profileContent" class="meta">Loading...</div>
+    </div>
+  </div>
+
+  <script>
+    let currentTab = 'all';
+    let allStatuses = [];
+
+    // Point Live Firefox button to port 6080 (works on Codespaces *.app.github.dev and localhost)
+    (function setupVncLink() {
+      const host = window.location.host;
+      let vncUrl = 'http://localhost:6080/vnc.html';
+      if (host.includes('-8000.')) {
+        vncUrl = window.location.protocol + '//' + host.replace('-8000.', '-6080.') + '/vnc.html';
+      }
+      document.getElementById('vncBtn').href = vncUrl;
+    })();
+
+    function setTab(tab, el) {
+      currentTab = tab;
+      document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+      el.classList.add('active');
+      loadJobs();
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function loadJobs() {
+      const q = document.getElementById('search').value;
+      const res = await fetch(`/api/jobs?tab=${encodeURIComponent(currentTab)}&q=${encodeURIComponent(q)}`);
+      const data = await res.json();
+      allStatuses = data.statuses || [];
+      document.getElementById('k-total').textContent = data.kpis.total;
+      document.getElementById('k-high').textContent = data.kpis.high_match;
+      document.getElementById('k-applied').textContent = data.kpis.applied;
+      document.getElementById('k-interview').textContent = data.kpis.interview_offer;
+      document.getElementById('k-blocked').textContent = data.kpis.blocked;
+      document.getElementById('k-closed').textContent = data.kpis.closed_rejected;
+
+      const tbody = document.getElementById('tbody');
+      if (!data.jobs.length) {
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:28px;">No matching jobs found.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = data.jobs.map(j => {
+        const sc = j.score != null ? Number(j.score).toFixed(1) : '—';
+        const scClass = (j.score || 0) >= 4.5 ? 'score score-hi' : 'score';
+        const opts = allStatuses.map(st => `<option value="${st}" ${j.status === st ? 'selected' : ''}>${st}</option>`).join('');
+        const noteVal = j.note || j.verdict_evidence || '';
+        const jid = encodeURIComponent(j.id);
+        return `<tr>
+          <td><span class="${scClass}">${sc}</span></td>
+          <td>
+            <a class="role-link" href="${esc(j.url)}" target="_blank">${esc(j.title)}</a>
+            <div class="meta">${esc(j.company)} · ${esc(j.location || 'US')}${j.sent_at ? ' · Applied ' + esc(j.sent_at.slice(0,10)) : ''}</div>
+          </td>
+          <td>
+            <select onchange="updateStatus(decodeURIComponent('${jid}'), this.value, null)">${opts}</select>
+          </td>
+          <td>
+            <input class="note-input" value="${esc(noteVal)}" placeholder="Add note..."
+              onblur="updateStatus(decodeURIComponent('${jid}'), this.closest('tr').querySelector('select').value, this.value)" />
+          </td>
+          <td style="text-align:right; white-space:nowrap;">
+            <button class="btn-sm" onclick="runApply(decodeURIComponent('${jid}'), true)">Dry Run</button>
+            <button class="btn-sm btn-success" onclick="runApply(decodeURIComponent('${jid}'), false)">Apply</button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function updateStatus(jobId, status, note) {
+      await fetch('/api/jobs/status', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({job_id: jobId, status, note})
+      });
+      loadJobs();
+    }
+
+    async function addJob() {
+      const company = document.getElementById('add-company').value.trim();
+      const title = document.getElementById('add-title').value.trim();
+      const url = document.getElementById('add-url').value.trim();
+      const location = document.getElementById('add-loc').value.trim() || 'United States';
+      if (!company || !title || !url) { alert('Please enter Company, Role, and URL.'); return; }
+      const res = await fetch('/api/jobs/add', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({company, title, url, location})
+      });
+      if (!res.ok) { const e = await res.json(); alert(e.detail || 'Failed to add'); return; }
+      document.getElementById('add-company').value = '';
+      document.getElementById('add-title').value = '';
+      document.getElementById('add-url').value = '';
+      loadJobs();
+    }
+
+    async function runApply(jobId, dryRun) {
+      if (!dryRun && !confirm('Submit a REAL application for this job?')) return;
+      const res = await fetch('/api/jobs/apply', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({job_id: jobId, dry_run: dryRun})
+      });
+      if (!res.ok) { const e = await res.json(); alert(e.detail || 'Could not start'); return; }
+      pollActivity();
+    }
+
+    async function pollActivity() {
+      const res = await fetch('/api/activity');
+      const a = await res.json();
+      document.getElementById('act-badge').textContent = a.running
+        ? `Running (${a.dry_run ? 'DRY RUN' : 'LIVE'}): ${a.company}`
+        : `Status: ${a.status}`;
+      if (a.logs && a.logs.length) {
+        const box = document.getElementById('act-logs');
+        box.textContent = a.logs.join('\\n');
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+
+    async function openProfile() {
+      document.getElementById('profileModal').style.display = 'flex';
+      const res = await fetch('/api/profile');
+      const p = await res.json();
+      const rows = Object.entries(p.answers || {}).map(([k, v]) =>
+        `<tr><td style="font-weight:600;white-space:nowrap;">${esc(k)}</td><td>${esc(v)}</td></tr>`
+      ).join('');
+      document.getElementById('profileContent').innerHTML = `
+        <div style="margin-bottom:10px;"><strong>Model:</strong> ${esc(p.model)} · <strong>Key:</strong> ${p.key_configured ? 'Configured' : 'Missing'}</div>
+        <div style="margin-bottom:12px;"><strong>Goals:</strong> ${esc(p.goals)}</div>
+        <table><thead><tr><th>Field</th><th>Saved Answer</th></tr></thead><tbody>${rows}</tbody></table>
+      `;
+    }
+
+    loadJobs();
+    pollActivity();
+    setInterval(pollActivity, 3000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    return DASHBOARD_HTML
+
+
+def run() -> None:
+    import uvicorn
+
+    port = int(os.environ.get("PORT", "8000"))
+    uvicorn.run("aihawk.web:app", host="0.0.0.0", port=port, reload=False)
+
+
+if __name__ == "__main__":
+    run()

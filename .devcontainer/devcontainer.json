@@ -4,11 +4,16 @@
     "dockerfile": "Dockerfile"
   },
   "forwardPorts": [
-    6080
+    6080,
+    8000
   ],
   "portsAttributes": {
     "6080": {
       "label": "Desktop (noVNC) - open /vnc.html",
+      "onAutoForward": "openBrowser"
+    },
+    "8000": {
+      "label": "AIHawk Web Dashboard",
       "onAutoForward": "openBrowser"
     }
   },

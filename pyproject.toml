@@ -32,6 +32,8 @@ dependencies = [
     "pyyaml>=6",
     "rich>=13",
     "textual>=0.80",
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
@@ -39,6 +41,7 @@ dev = ["pytest>=8", "ruff>=0.6", "pyarrow>=15"]  # pyarrow: the pipeline writes 
 
 [project.scripts]
 aihawk = "aihawk.cli:run"
+aihawk-web = "aihawk.web:run"
 
 [project.urls]
 Homepage = "https://github.com/feder-cr/Jobs_Applier_AI_Agent"
