@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from aihawk.config import default_home, load_config
@@ -121,6 +121,12 @@ CLEARANCE_RE = re.compile(
 _last_reconcile = 0.0
 
 
+def _ensure_resume_col(conn: sqlite3.Connection) -> None:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+    if "resume_used" not in cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN resume_used TEXT")
+
+
 def _auto_reconcile(force: bool = False) -> None:
     global _last_reconcile
     now_mono = time.monotonic()
@@ -134,6 +140,7 @@ def _auto_reconcile(force: bool = False) -> None:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
+        _ensure_resume_col(conn)
         conn.execute(
             "UPDATE jobs SET title = replace(title, '\u00e2\u20ac\u201c', '\u2013') WHERE title LIKE '%\u00e2\u20ac\u201c%'"
         )
@@ -209,10 +216,11 @@ def _query_jobs() -> list[dict[str, Any]]:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
+        _ensure_resume_col(conn)
         rows = conn.execute(
             """
             SELECT id, company, title, location, url, apply_url, status, score,
-                   note, sent_at, final_url, verdict, verdict_evidence, updated, reason
+                   note, sent_at, final_url, verdict, verdict_evidence, updated, reason, resume_used
             FROM jobs
             ORDER BY
                 CASE WHEN status IN ('submitted','unconfirmed','interview','offer') THEN 0
@@ -466,8 +474,16 @@ async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "Sai_Goutha
         )
         status = getattr(outcome, "status", "done")
         note = getattr(outcome, "note", "")
-        if not is_dry and status in STATUSES:
-            store.set_status(job.id, status, note=note)
+        if not is_dry:
+            if status in STATUSES:
+                store.set_status(job.id, status, note=note)
+            conn = sqlite3.connect(_home() / "data" / "jobs.db")
+            try:
+                _ensure_resume_col(conn)
+                conn.execute("UPDATE jobs SET resume_used = ? WHERE id = ?", (cv_pdf.name, job.id))
+                conn.commit()
+            finally:
+                conn.close()
         _activity["status"] = f"finished ({status})"
         _log(f"Completed ({'DRY RUN' if is_dry else 'LIVE'}): {status} — {note}")
     except Exception as exc:  # noqa: BLE001
@@ -524,7 +540,7 @@ def api_export_csv() -> PlainTextResponse:
     rows = _query_jobs()
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["Company", "Role", "Location", "Score", "Status", "Date Applied", "Position URL", "Notes / Verdict", "Final URL"])
+    writer.writerow(["Company", "Role", "Location", "Score", "Status", "Date Applied", "Resume Used", "Position URL", "Notes / Verdict", "Final URL"])
     for r in rows:
         writer.writerow(
             [
@@ -534,6 +550,7 @@ def api_export_csv() -> PlainTextResponse:
                 r.get("score") if r.get("score") is not None else "",
                 r.get("status") or "",
                 r.get("sent_at") or "",
+                r.get("resume_used") or "",
                 r.get("url") or "",
                 r.get("verdict_evidence") or r.get("note") or "",
                 r.get("final_url") or "",
@@ -551,6 +568,16 @@ def api_resumes() -> dict[str, Any]:
     prof = Path("my_profile")
     pdfs = sorted(p.name for p in prof.glob("*.pdf")) if prof.is_dir() else []
     return {"resumes": pdfs}
+
+
+@app.get("/api/resumes/{filename}")
+def api_resume_file(filename: str) -> FileResponse:
+    if Path(filename).name != filename or not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Invalid resume filename")
+    path = Path("my_profile") / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Resume not found")
+    return FileResponse(path, media_type="application/pdf", filename=filename)
 
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -760,7 +787,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <th>Date Applied</th>
               <th>Company &amp; Role</th>
               <th>Status</th>
-              <th>Outcome / Recruiter Notes</th>
+              <th>Resume</th>
+            <th>Outcome / Recruiter Notes</th>
               <th style="text-align:right;">Position Link</th>
             </tr>
           </thead>
@@ -820,7 +848,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       renderAppliedView();
     }
 
-    function renderAppliedView() {
+    function resumeCell(ru) {
+  if (!ru) return '<span class="meta">—</span>';
+  if (ru.startsWith('http')) {
+    return `<a class="btn btn-sm" href="${esc(ru)}" target="_blank">View Drive Resume</a>`;
+  }
+  if (ru.toLowerCase().endsWith('.pdf')) {
+    const lbl = ru.includes('AI_Platform') ? 'AI Platform Resume' : 'Backend Java Resume';
+    return `<a class="btn btn-sm" href="/api/resumes/${encodeURIComponent(ru)}" target="_blank">${esc(lbl)}</a>`;
+  }
+  return `<span class="meta">${esc(ru)}</span>`;
+}
+
+function resumeMetaBadge(ru) {
+  if (!ru) return '';
+  if (ru.startsWith('http')) {
+    return ` · <a href="${esc(ru)}" target="_blank" style="color:var(--accent);text-decoration:none;">Resume</a>`;
+  }
+  if (ru.toLowerCase().endsWith('.pdf')) {
+    const lbl = ru.includes('AI_Platform') ? 'AI Platform Resume' : 'Backend Java Resume';
+    return ` · <a href="/api/resumes/${encodeURIComponent(ru)}" target="_blank" style="color:var(--accent);text-decoration:none;">${esc(lbl)}</a>`;
+  }
+  return ` · ${esc(ru)}`;
+}
+
+function renderAppliedView() {
       const needle = (document.getElementById('appliedSearch').value || '').trim().toLowerCase();
       const rows = appliedCache.filter(j =>
         !needle ||
@@ -831,7 +883,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       );
       const body = document.getElementById('appliedBody');
       if (!rows.length) {
-        body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:28px;">No applied jobs yet.</td></tr>';
+        body.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:28px;">No applied jobs yet.</td></tr>';
         return;
       }
       body.innerHTML = rows.map(j => {
@@ -848,7 +900,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <td>
             <select onchange="updateStatus(decodeURIComponent('${jid}'), this.value, null)">${opts}</select>
           </td>
-          <td>
+          <td>${resumeCell(j.resume_used)}</td>
+      <td>
             <textarea class="note-box" rows="2" placeholder="Recruiter update, closed, moved..."
               onblur="updateStatus(decodeURIComponent('${jid}'), this.closest('tr').querySelector('select').value, this.value)">${esc(noteVal)}</textarea>
           </td>
@@ -913,7 +966,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <td><span class="${scClass}">${sc}</span></td>
           <td>
             <a class="role-link" href="${esc(j.url)}" target="_blank">${esc(j.title)}</a>
-            <div class="meta">${esc(j.company)} · ${esc(j.location || 'US')}${j.sent_at ? ' · Applied ' + esc(j.sent_at.slice(0,10)) : ''}</div>
+            <div class="meta">${esc(j.company)} · ${esc(j.location || 'US')}${j.sent_at ? ' · Applied ' + esc(j.sent_at.slice(0,10)) : ''}${resumeMetaBadge(j.resume_used)}</div>
           </td>
           <td>
             <select onchange="updateStatus(decodeURIComponent('${jid}'), this.value, null)">${opts}</select>
