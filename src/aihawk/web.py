@@ -447,7 +447,7 @@ async def _resolve_resume(client: Any, cfg: Any, cv_text: str, job: Job, resume_
             from aihawk.tailor import tailor_resume_for_job
             pdf_path, rel_key = await tailor_resume_for_job(client, cfg.quick_model, cv_text, job, Path("my_profile"))
             _log(f"Tailored resume ready: {rel_key}")
-            with sqlite3.connect(_db_path()) as conn:
+            with sqlite3.connect(_home() / "data" / "jobs.db") as conn:
                 conn.execute("UPDATE jobs SET resume_used = ? WHERE id = ?", (rel_key, job.id))
                 conn.commit()
             return pdf_path, rel_key
@@ -456,12 +456,8 @@ async def _resolve_resume(client: Any, cfg: Any, cv_text: str, job: Job, resume_
     selected_pdf = Path("my_profile") / Path(resume_name).name
     if selected_pdf.is_file():
         return selected_pdf.resolve(), selected_pdf.name
-    cv_pdf = cfg.data_dir / "cvs" / "original-cv.pdf"
-    if not cv_pdf.is_file():
-        fallback = Path("my_profile/Sai_Goutham_Goureddy_Resume.pdf").resolve()
-        if fallback.is_file():
-            cv_pdf = fallback
-    return cv_pdf, cv_pdf.name
+    fallback = Path("my_profile/Sai_Goutham_Goureddy_Resume.pdf").resolve()
+    return fallback, fallback.name
 
 
 async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "AUTO_TAILOR") -> None:
@@ -1065,9 +1061,9 @@ function renderAppliedView() {
     // Point Live Firefox button to port 6080 (works on Codespaces *.app.github.dev and localhost)
     (function setupVncLink() {
       const host = window.location.host;
-      let vncUrl = 'http://localhost:6080/vnc.html';
+      let vncUrl = 'http://localhost:6080/vnc.html?autoconnect=true&resize=scale';
       if (host.includes('-8000.')) {
-        vncUrl = window.location.protocol + '//' + host.replace('-8000.', '-6080.') + '/vnc.html';
+        vncUrl = window.location.protocol + '//' + host.replace('-8000.', '-6080.') + '/vnc.html?autoconnect=true&resize=scale';
       }
       document.getElementById('vncBtn').href = vncUrl;
     })();
