@@ -182,6 +182,7 @@ class AnswerUpdate(BaseModel):
 def api_jobs(
     q: str = Query("", description="Search query"),
     tab: str = Query("all", description="Filter tab"),
+    status: str = Query("all", description="Exact status filter"),
     direct_only: bool = Query(True, description="Exclude staffing/consulting/blocked companies and non-target stacks"),
     limit: int = Query(250, ge=1, le=2000),
 ) -> dict[str, Any]:
@@ -221,6 +222,11 @@ def api_jobs(
         filtered = [r for r in rows if r["status"] in ("blocked", "refused", "failed")]
     elif tab == "closed":
         filtered = [r for r in rows if r["status"] in ("rejected", "closed", "moved")]
+
+    # Exact status dropdown filter
+    st_filter = status.strip().lower()
+    if st_filter and st_filter != "all":
+        filtered = [r for r in filtered if (r.get("status") or "").lower() == st_filter]
 
     # Search filter
     needle = q.strip().lower()
@@ -522,7 +528,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       padding: 10px; font-family: ui-monospace, Menlo, monospace; font-size: 11.5px;
       color: #cbd5e1; height: 115px; overflow-y: auto; white-space: pre-wrap; margin-top: 8px;
     }
-    .note-input { width: 190px; font-size: 11.5px; padding: 4px 7px; }
+    .note-box {
+      width: 100%; min-width: 260px; max-width: 380px; min-height: 44px;
+      padding: 6px 9px; border-radius: 7px; border: 1px solid var(--border);
+      background: #0f172a; color: #e2e8f0; font-family: inherit; font-size: 12.5px;
+      line-height: 1.4; resize: vertical; white-space: pre-wrap;
+    }
+    .note-box:focus { outline: none; border-color: var(--primary); background: #020617; }
     .modal-bg {
       display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.7);
       align-items: center; justify-content: center; z-index: 50; padding: 20px;
@@ -594,11 +606,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button class="tab" data-tab="closed" onclick="setTab('closed', this)">Closed / Rejected</button>
       </div>
       <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <select id="statusFilter" onchange="loadJobs()" title="Filter by Status">
+          <option value="all">Status: All</option>
+          <option value="scored">Status: scored</option>
+          <option value="new">Status: new</option>
+          <option value="review">Status: review</option>
+          <option value="ready">Status: ready</option>
+          <option value="submitted">Status: submitted</option>
+          <option value="interview">Status: interview</option>
+          <option value="offer">Status: offer</option>
+          <option value="blocked">Status: blocked</option>
+          <option value="rejected">Status: rejected</option>
+          <option value="closed">Status: closed</option>
+          <option value="moved">Status: moved</option>
+          <option value="failed">Status: failed</option>
+        </select>
         <label style="display:inline-flex; align-items:center; gap:6px; font-size:12.5px; cursor:pointer; user-select:none;">
           <input type="checkbox" id="directOnly" checked onchange="loadJobs()" />
           <span>Direct Clients Only <span id="hidden-badge" class="meta"></span></span>
         </label>
-        <input id="search" placeholder="Search company, role, location, notes..." oninput="loadJobs()" style="min-width:260px;" />
+        <input id="search" placeholder="Search company, role, location, notes..." oninput="loadJobs()" style="min-width:240px;" />
       </div>
     </div>
 
@@ -702,8 +729,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <select onchange="updateStatus(decodeURIComponent('${jid}'), this.value, null)">${opts}</select>
           </td>
           <td>
-            <input class="note-input" style="width:260px;" value="${esc(noteVal)}" placeholder="Recruiter update, closed, moved..."
-              onblur="updateStatus(decodeURIComponent('${jid}'), this.closest('tr').querySelector('select').value, this.value)" />
+            <textarea class="note-box" rows="2" placeholder="Recruiter update, closed, moved..."
+              onblur="updateStatus(decodeURIComponent('${jid}'), this.closest('tr').querySelector('select').value, this.value)">${esc(noteVal)}</textarea>
           </td>
           <td style="text-align:right;white-space:nowrap;">
             <a class="btn btn-sm" href="${esc(j.url)}" target="_blank">Open Posting</a>
@@ -735,8 +762,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     async function loadJobs() {
       const q = document.getElementById('search').value;
+      const st = document.getElementById('statusFilter').value;
       const directOnly = document.getElementById('directOnly').checked;
-      const res = await fetch(`/api/jobs?tab=${encodeURIComponent(currentTab)}&q=${encodeURIComponent(q)}&direct_only=${directOnly}`);
+      const res = await fetch(`/api/jobs?tab=${encodeURIComponent(currentTab)}&status=${encodeURIComponent(st)}&q=${encodeURIComponent(q)}&direct_only=${directOnly}`);
       const data = await res.json();
       allStatuses = data.statuses || [];
       document.getElementById('hidden-badge').textContent = data.kpis.hidden ? `(${data.kpis.hidden} consulting/non-target hidden)` : '';
@@ -769,8 +797,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <select onchange="updateStatus(decodeURIComponent('${jid}'), this.value, null)">${opts}</select>
           </td>
           <td>
-            <input class="note-input" value="${esc(noteVal)}" placeholder="Add note..."
-              onblur="updateStatus(decodeURIComponent('${jid}'), this.closest('tr').querySelector('select').value, this.value)" />
+            <textarea class="note-box" rows="2" placeholder="Add note..."
+              onblur="updateStatus(decodeURIComponent('${jid}'), this.closest('tr').querySelector('select').value, this.value)">${esc(noteVal)}</textarea>
           </td>
           <td style="text-align:right; white-space:nowrap;">
             <button class="btn-sm" onclick="runApply(decodeURIComponent('${jid}'), true)">Dry Run</button>
