@@ -1,0 +1,22 @@
+{
+  "name": "AIHawk (Sai Goutham) - desktop for Firefox",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "forwardPorts": [
+    6080
+  ],
+  "portsAttributes": {
+    "6080": {
+      "label": "Desktop (noVNC) - open /vnc.html",
+      "onAutoForward": "openBrowser"
+    }
+  },
+  "secrets": {
+    "ORCAROUTER_API_KEY": {
+      "description": "OrcaRouter key (https://www.orcarouter.ai). Pays for the AI that reads your resume and fills forms."
+    }
+  },
+  "postCreateCommand": "pip install -e . && ([ -f my_profile/seed_config.sh ] && bash my_profile/seed_config.sh || true)",
+  "postStartCommand": "bash .devcontainer/start-desktop.sh"
+}
