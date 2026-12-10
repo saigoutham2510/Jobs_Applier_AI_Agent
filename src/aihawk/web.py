@@ -11,6 +11,7 @@ import sqlite3
 import time
 from collections import deque
 from datetime import UTC, datetime
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -193,6 +194,7 @@ _activity: dict[str, Any] = {
     "started_at": "",
     "status": "idle",
     "stop_requested": False,
+    "needs_action": None,
     "logs": deque(maxlen=80),
 }
 
@@ -413,6 +415,30 @@ def api_add_job(req: AddJobRequest) -> dict[str, Any]:
     return {"ok": True, "id": url}
 
 
+
+def _open_in_live_firefox(url: str, profile_dir: Path | None = None) -> None:
+    if not url:
+        return
+    bins = sorted(Path.home().glob(".cache/invisible-playwright/*/firefox"))
+    if not bins:
+        return
+    prof = str(profile_dir or (Path.home() / ".aihawk" / "browser-profile"))
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":1")
+    try:
+        with open("/tmp/firefox-assist.log", "ab") as logf:
+            subprocess.Popen(
+                [str(bins[0]), "--profile", prof, url],
+                env=env,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        _log(f"Opened blocked page in Live Firefox (noVNC): {url}")
+    except Exception as exc:
+        _log(f"Could not open Live Firefox: {exc}")
+
+
 @app.post("/api/jobs/apply")
 async def api_apply_job(req: ApplyRequest) -> dict[str, Any]:
     if _activity["running"]:
@@ -432,6 +458,7 @@ async def api_apply_job(req: ApplyRequest) -> dict[str, Any]:
             "dry_run": req.dry_run,
             "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "status": "running",
+            "needs_action": None,
         }
     )
     mode = "DRY RUN" if req.dry_run else "LIVE APPLY"
@@ -523,6 +550,16 @@ async def _run_apply_task(job: Job, is_dry: bool, resume_name: str = "AUTO_TAILO
             conn.commit()
         finally:
             conn.close()
+        if status in ("blocked", "refused", "failed"):
+            _activity["needs_action"] = {
+                "job_id": job.id,
+                "company": job.company,
+                "title": job.title,
+                "url": job.url,
+                "reason": detail,
+                "resume": resume_key,
+            }
+            _open_in_live_firefox(job.url, cfg.browser_profile)
         _activity["status"] = f"finished ({status})"
         _log(f"Completed ({'DRY RUN' if is_dry else 'LIVE'}): {status} - {detail}")
     except Exception as exc:  # noqa: BLE001
@@ -555,6 +592,7 @@ async def api_apply_ready(req: BatchApplyRequest) -> dict[str, Any]:
     _activity["dry_run"] = req.dry_run
     _activity["started_at"] = datetime.now(UTC).isoformat(timespec="seconds")
     _activity["status"] = f"batch 0/{len(jobs)}"
+    _activity["needs_action"] = None
     _activity["logs"].clear()
     _log(f"Queued batch ({'DRY RUN' if req.dry_run else 'LIVE'}): {len(jobs)} ready jobs using {req.resume}")
     asyncio.create_task(_run_batch_apply_task(jobs, req.dry_run, req.resume))
@@ -642,6 +680,16 @@ async def _run_batch_apply_task(jobs: list[Job], is_dry: bool, resume_name: str)
                     conn.commit()
                 finally:
                     conn.close()
+                if status in ("blocked", "refused", "failed"):
+                    _activity["needs_action"] = {
+                        "job_id": job.id,
+                        "company": job.company,
+                        "title": job.title,
+                        "url": job.url,
+                        "reason": detail,
+                        "resume": resume_key,
+                    }
+                    _open_in_live_firefox(job.url, cfg.browser_profile)
                 _log(f"[{i}/{total}] Finished ({'DRY RUN' if is_dry else 'LIVE'}): {status} - {detail}")
             except Exception as exc:  # noqa: BLE001
                 _log(f"[{i}/{total}] Error on {job.company}: {type(exc).__name__}: {exc}")
@@ -669,8 +717,15 @@ def api_activity() -> dict[str, Any]:
         "dry_run": _activity["dry_run"],
         "started_at": _activity["started_at"],
         "status": _activity["status"],
+        "needs_action": _activity.get("needs_action"),
         "logs": list(_activity["logs"]),
     }
+
+
+@app.post("/api/activity/clear-action")
+def api_clear_action() -> dict[str, Any]:
+    _activity["needs_action"] = None
+    return {"ok": True}
 
 
 @app.get("/api/profile")
@@ -860,7 +915,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="card kpi-card" onclick="jumpTo('queue','closed')" title="Show Closed / Rejected jobs"><div class="kpi-label">Closed / Rejected</div><div class="kpi-val c-red" id="k-closed">—</div></div>
     </div>
 
-    <div id="queueView">
+    <div id="actionBanner" class="card" style="display:none;margin-bottom:14px;border:1px solid #f59e0b;background:rgba(245,158,11,0.12);">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+      <div style="flex:1;min-width:260px;">
+        <div style="font-weight:700;color:#fbbf24;font-size:15px;" id="actionTitle">Needs Your Action</div>
+        <div style="color:#fde68a;font-size:13px;margin-top:4px;" id="actionReason"></div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <button class="btn-sm" style="border-color:#f59e0b;color:#fde68a;" onclick="openLiveFirefox()">Open Live Firefox (noVNC)</button>
+        <a id="actionPostingLink" class="btn btn-sm" href="#" target="_blank">Open Posting</a>
+        <button class="btn-sm btn-success" onclick="retryActionApply()">I Signed In — Retry Apply</button>
+        <button class="btn-sm btn-primary" onclick="markActionSubmitted()">I Completed It — Mark Submitted</button>
+        <button class="btn-sm" onclick="dismissActionBanner()">Dismiss</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="queueView">
     <div class="grid-2">
       <div class="card">
         <div style="font-weight:600;">Add Company / Position URL Directly</div>
@@ -1256,10 +1327,82 @@ function renderAppliedView() {
     }
 
     let wasRunning = false;
-async function pollActivity() {
+let currentAction = null;
+  let lastActionKey = null;
+
+  function playNoticeTone() {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+      osc.frequency.setValueAtTime(880, ctx.currentTime + 0.14);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.38);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.4);
+    } catch (_) {}
+  }
+
+  function openLiveFirefox() {
+    const btn = document.getElementById('vncBtn');
+    if (btn && btn.href) window.open(btn.href, '_blank');
+  }
+
+  async function retryActionApply() {
+    if (!currentAction) return;
+    const jid = currentAction.job_id;
+    await dismissActionBanner();
+    await runApply(jid, false);
+  }
+
+  async function markActionSubmitted() {
+    if (!currentAction) return;
+    const jid = currentAction.job_id;
+    await updateStatus(jid, 'submitted', 'Completed manually via Live Firefox');
+    await dismissActionBanner();
+  }
+
+  async function dismissActionBanner() {
+    currentAction = null;
+    lastActionKey = null;
+    const b = document.getElementById('actionBanner');
+    if (b) b.style.display = 'none';
+    await fetch('/api/activity/clear-action', { method: 'POST' });
+  }
+
+  function renderActionBanner(na) {
+    const b = document.getElementById('actionBanner');
+    if (!b) return;
+    if (!na) {
+      currentAction = null;
+      lastActionKey = null;
+      b.style.display = 'none';
+      return;
+    }
+    currentAction = na;
+    document.getElementById('actionTitle').textContent = 'Needs Your Action — ' + (na.company || '') + ': ' + (na.title || '');
+    document.getElementById('actionReason').textContent = na.reason || '';
+    const link = document.getElementById('actionPostingLink');
+    if (link) link.href = na.url || '#';
+    b.style.display = 'block';
+    const key = (na.job_id || '') + '|' + (na.reason || '');
+    if (key !== lastActionKey) {
+      lastActionKey = key;
+      playNoticeTone();
+    }
+  }
+
+  async function pollActivity() {
       const res = await fetch('/api/activity');
       const a = await res.json();
-  if (wasRunning && !a.running) { loadJobs(); }
+  renderActionBanner(a.needs_action || null);
+    if (wasRunning && !a.running) { loadJobs(); }
   wasRunning = Boolean(a.running);
       const stopBtn = document.getElementById('stopBatchBtn');
       if (stopBtn) stopBtn.style.display = a.running ? 'inline-block' : 'none';
