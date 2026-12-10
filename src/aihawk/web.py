@@ -815,11 +815,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       color: #cbd5e1; height: 115px; overflow-y: auto; white-space: pre-wrap; margin-top: 8px;
     }
     .note-box {
-      width: 100%; min-width: 260px; max-width: 380px; min-height: 44px;
-      padding: 6px 9px; border-radius: 7px; border: 1px solid var(--border);
-      background: #0f172a; color: #e2e8f0; font-family: inherit; font-size: 12.5px;
-      line-height: 1.4; resize: vertical; white-space: pre-wrap;
-    }
+    width: 100%; min-width: 260px; max-width: 440px; min-height: 36px;
+    padding: 6px 9px; border-radius: 7px; border: 1px solid var(--border);
+    background: #0f172a; color: #e2e8f0; font-family: inherit; font-size: 12.5px;
+    line-height: 1.4; overflow: hidden; resize: none; white-space: pre-wrap;
+  }
     .note-box:focus { outline: none; border-color: var(--primary); background: #020617; }
     .modal-bg {
       display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.7);
@@ -986,13 +986,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let allStatuses = [];
     let appliedCache = [];
 
-    function switchView(v) {
+    function autoGrow(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.max(36, el.scrollHeight + 2) + 'px';
+}
+function autoGrowAll() {
+  document.querySelectorAll('textarea.note-box').forEach(autoGrow);
+}
+function switchView(v) {
       currentView = v;
       document.getElementById('queueView').style.display = v === 'queue' ? 'block' : 'none';
       document.getElementById('appliedView').style.display = v === 'applied' ? 'block' : 'none';
       document.getElementById('viewQueueBtn').classList.toggle('active', v === 'queue');
       document.getElementById('viewAppliedBtn').classList.toggle('active', v === 'applied');
       if (v === 'applied') loadAppliedView();
+  else autoGrowAll();
     }
 
     function jumpTo(view, tab) {
@@ -1084,14 +1092,15 @@ function renderAppliedView() {
           </td>
           <td>${resumeCell(j.resume_used)}</td>
       <td>
-            <textarea class="note-box" rows="2" placeholder="Recruiter update, closed, moved..."
+            <textarea class="note-box" rows="1" oninput="autoGrow(this)" placeholder="Recruiter update, closed, moved..."
               onblur="updateStatus(decodeURIComponent('${jid}'), this.closest('tr').querySelector('select').value, this.value)">${esc(noteVal)}</textarea>
           </td>
           <td style="text-align:right;white-space:nowrap;">
             <a class="btn btn-sm" href="${esc(j.url)}" target="_blank">Open Posting</a>
           </td>
         </tr>`;
-      }).join('');
+  }).join('');
+  autoGrowAll();
     }
 
     // Point Live Firefox button to port 6080 (works on Codespaces *.app.github.dev and localhost)
@@ -1160,7 +1169,7 @@ function renderAppliedView() {
           <td style="white-space:nowrap;color:var(--muted);">${esc(j.sent_at ? j.sent_at.slice(0,10) : '—')}</td>
       <td>${resumeCell(j.resume_used)}</td>
       <td>
-            <textarea class="note-box" rows="2" placeholder="Add note..."
+            <textarea class="note-box" rows="1" oninput="autoGrow(this)" placeholder="Add note..."
               onblur="updateStatus(decodeURIComponent('${jid}'), this.closest('tr').querySelector('select').value, this.value)">${esc(noteVal)}</textarea>
           </td>
           <td style="text-align:right; white-space:nowrap;">
@@ -1168,7 +1177,8 @@ function renderAppliedView() {
             <button class="btn-sm btn-success" onclick="runApply(decodeURIComponent('${jid}'), false)">Apply</button>
           </td>
         </tr>`;
-      }).join('');
+  }).join('');
+  autoGrowAll();
     }
 
     async function updateStatus(jobId, status, note) {
