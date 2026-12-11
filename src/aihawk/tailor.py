@@ -94,24 +94,20 @@ def _render_pdf(data: dict[str, Any], out_path: Path) -> Path:
     pdf.add_page()
 
     # Header
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "B", 16)
     pdf.set_text_color(15, 23, 42)
     pdf.cell(0, 7, "SAI GOUTHAM GOUREDDY", align="C", new_x="LMARGIN", new_y="NEXT")
 
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "B", 9.5)
     pdf.set_text_color(30, 58, 138)
-    pdf.multi_cell(0, 4.5, _clean_latin1(data.get("headline") or "Senior Software Engineer"), align="C")
+    pdf.multi_cell(0, 4.5, _clean_latin1(data.get("headline") or "Senior Software Engineer"), align="C", new_x="LMARGIN", new_y="NEXT")
 
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "", 8.5)
     pdf.set_text_color(71, 85, 105)
-    pdf.cell(
-        0,
-        4.5,
-        "gsaigouthamreddy@gmail.com | 816-548-0093 | Parsippany, NJ, USA | https://www.linkedin.com/in/saigouthamreddy",
-        align="C",
-        new_x="LMARGIN",
-        new_y="NEXT",
-    )
+    pdf.multi_cell(0, 4.5, "gsaigouthamreddy@gmail.com | 816-548-0093 | Parsippany, NJ, USA | linkedin.com/in/saigouthamreddy", align="C", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
 
     def section(title: str) -> None:
@@ -137,11 +133,9 @@ def _render_pdf(data: dict[str, Any], out_path: Path) -> Path:
     for grp in data.get("skill_groups") or []:
         cat = _clean_latin1(grp.get("category") or "")
         items = _clean_latin1(grp.get("items") or "")
-        pdf.set_font("Helvetica", "B", 9)
         pdf.set_x(pdf.l_margin)
-        pdf.write(4.2, f"{cat}: ")
         pdf.set_font("Helvetica", "", 9)
-        pdf.multi_cell(0, 4.2, items, new_x="LMARGIN", new_y="NEXT")
+        pdf.multi_cell(0, 4.3, f"**{cat}:** {items}", markdown=True, new_x="LMARGIN", new_y="NEXT")
 
     # Experience
     section("Professional Experience")
@@ -164,7 +158,7 @@ def _render_pdf(data: dict[str, Any], out_path: Path) -> Path:
         pdf.set_text_color(17, 24, 39)
         for bullet in exp.get("bullets") or []:
             pdf.set_x(pdf.l_margin + 3)
-            pdf.multi_cell(0, 4.1, "- " + _clean_latin1(bullet), new_x="LMARGIN", new_y="NEXT")
+            pdf.multi_cell(pdf.w - pdf.l_margin - pdf.r_margin - 3, 4.1, "- " + _clean_latin1(bullet), new_x="LMARGIN", new_y="NEXT")
 
     # Education
     section("Education")
